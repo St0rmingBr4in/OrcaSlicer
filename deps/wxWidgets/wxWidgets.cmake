@@ -55,6 +55,7 @@ Snapmaker_Orca_add_cmake_project(
         -DwxUSE_LIBTIFF=OFF
         -DwxUSE_NANOSVG=OFF
         -DwxUSE_EXPAT=sys
+        -DCMAKE_TRY_COMPILE_PLATFORM_VARIABLES=CMAKE_POLICY_VERSION_MINIMUM
 )
 
 if (MSVC)
