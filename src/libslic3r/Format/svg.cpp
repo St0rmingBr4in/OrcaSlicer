@@ -141,8 +141,9 @@ bool get_svg_profile(const char *path, std::vector<Element_Info> &element_infos,
     int name_index = 1;
     // Per-shape 2D footprints (Slic3r::Polygons, scaled coords) and assigned
     // extrusion heights, used to determine the height of each subsequent shape.
-    std::vector<Slic3r::Polygons> processed_footprints;
-    std::vector<double>           processed_heights;
+    std::vector<Slic3r::Polygons>     processed_footprints;
+    std::vector<Slic3r::BoundingBox>  processed_bboxes;   // cached for fast pre-filtering
+    std::vector<double>               processed_heights;
 
     for (NSVGshape *shape = svg_data->shapes; shape; shape = shape->next) {
         char *      id     = shape->id;
@@ -226,9 +227,42 @@ bool get_svg_profile(const char *path, std::vector<Element_Info> &element_infos,
         // built from the original outline after the fill volume is created.
         auto raw_path_line_points = path_line_points;
 
+        // For solid-fill shapes, normalize the polygon through ClipperLib union_()
+        // to remove self-intersections and ensure consistent winding before OCCT.
+        // Raw bezier-interpolated paths can have tiny artefacts that cause OCCT to hang.
+        if (has_solid_fill) {
+            const double scale_s = 1e6;
+            Polygons polys;
+            for (const auto &profile : path_line_points) {
+                ClipperLib::Path pt;
+                for (const auto &lp : profile)
+                    pt.push_back(IntPoint((cInt)(lp.first.X() * scale_s),
+                                          (cInt)(lp.first.Y() * scale_s)));
+                pt.push_back(IntPoint((cInt)(profile.back().second.X() * scale_s),
+                                       (cInt)(profile.back().second.Y() * scale_s)));
+                polys.emplace_back(Polygon(pt));
+            }
+            polys = union_(polys);
+
+            std::vector<std::vector<std::pair<gp_Pnt, gp_Pnt>>> new_plp;
+            for (const auto &poly : polys) {
+                std::vector<std::pair<gp_Pnt, gp_Pnt>> pll;
+                for (int i = 0; i + 1 < (int) poly.size(); ++i) {
+                    gp_Pnt p1(poly[i][0]   / scale_s, poly[i][1]   / scale_s, 0);
+                    gp_Pnt p2(poly[i+1][0] / scale_s, poly[i+1][1] / scale_s, 0);
+                    pll.push_back({p1, p2});
+                }
+                pll.push_back({ {poly.back()[0]  / scale_s, poly.back()[1]  / scale_s, 0},
+                                 {poly.front()[0] / scale_s, poly.front()[1] / scale_s, 0} });
+                new_plp.push_back(std::move(pll));
+            }
+            if (!new_plp.empty())
+                path_line_points = std::move(new_plp);
+        }
+
         // ClipperOffset is only needed for stroke-only shapes: it converts the
         // skeletal path into a solid band with width = strokeWidth.
-        // Solid-fill shapes use the raw closed polygon directly (no offset).
+        // Solid-fill shapes use the normalized polygon above (no offset).
         if (!has_solid_fill && shape->fill.gradient == nullptr) {
             double scale_size = 1e6;
             std::vector<std::vector<std::pair<gp_Pnt, gp_Pnt>>> new_path_line_points;
@@ -313,14 +347,22 @@ bool get_svg_profile(const char *path, std::vector<Element_Info> &element_infos,
             current_footprint.push_back(std::move(poly));
         }
 
+        // Compute bounding box for this footprint (used as fast pre-filter below).
+        Slic3r::BoundingBox curr_bbox;
+        for (const auto &poly : current_footprint) curr_bbox.merge(poly.bounding_box());
+
         const double base_height = 10.0;
         const double z_step      = 0.2;
         double height = base_height;
         for (size_t j = 0; j < processed_footprints.size(); ++j) {
+            // Skip the expensive exact intersection if bounding boxes don't overlap.
+            if (!curr_bbox.overlap(processed_bboxes[j]))
+                continue;
             if (!Slic3r::intersection(current_footprint, processed_footprints[j]).empty())
                 height = std::max(height, processed_heights[j] + z_step);
         }
         processed_footprints.push_back(std::move(current_footprint));
+        processed_bboxes.push_back(curr_bbox);
         processed_heights.push_back(height);
 
         gp_Vec      dir(0, 0, height);
