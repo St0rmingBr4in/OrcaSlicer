@@ -5,6 +5,7 @@
 #include "svg.hpp"
 #include "nanosvg/nanosvg.h"
 
+#include <map>
 #include <string>
 
 #include <boost/log/trivial.hpp>
@@ -29,8 +30,9 @@ const double STEP_TRANS_ANGLE_RES   = 1;
 
 struct Element_Info
 {
-    std::string name;
+    std::string  name;
     unsigned int color;
+    bool         has_fill; // true if fill.type == NSVG_PAINT_COLOR
     TopoDS_Shape shape;
 };
 
@@ -136,6 +138,11 @@ bool get_svg_profile(const char *path, std::vector<Element_Info> &element_infos,
     }
 
     int name_index = 1;
+    // Per-shape bounding boxes {xmin,ymin,xmax,ymax} (SVG/mm space) and assigned
+    // extrusion heights, used to determine the height of each subsequent shape.
+    std::vector<std::array<float, 4>> processed_bounds;
+    std::vector<double>               processed_heights;
+
     for (NSVGshape *shape = svg_data->shapes; shape; shape = shape->next) {
         char *      id     = shape->id;
 
@@ -276,7 +283,25 @@ bool get_svg_profile(const char *path, std::vector<Element_Info> &element_infos,
         if (wires.empty())
             continue;
 
-        gp_Vec      dir(0, 0, 10);
+        // Use NanoSVG's pre-computed bounding box {xmin,ymin,xmax,ymax} to detect
+        // whether this shape overlaps any earlier shape (lower SVG paint order).
+        std::array<float, 4> curr_bbox = {shape->bounds[0], shape->bounds[1],
+                                          shape->bounds[2], shape->bounds[3]};
+
+        const double base_height = 10.0;
+        const double z_step      = 0.2;
+        double height = base_height;
+        for (size_t j = 0; j < processed_bounds.size(); ++j) {
+            const auto &b = processed_bounds[j];
+            bool overlaps = curr_bbox[0] < b[2] && curr_bbox[2] > b[0] &&
+                            curr_bbox[1] < b[3] && curr_bbox[3] > b[1];
+            if (overlaps)
+                height = std::max(height, processed_heights[j] + z_step);
+        }
+        processed_bounds.push_back(curr_bbox);
+        processed_heights.push_back(height);
+
+        gp_Vec      dir(0, 0, height);
         BRepBuilderAPI_MakeFace face_make(wires[index]);
         for (int i = 0; i < wires.size(); ++i) {
             if (index == i)
@@ -288,9 +313,19 @@ bool get_svg_profile(const char *path, std::vector<Element_Info> &element_infos,
         TopoDS_Shape element_shape = BRepPrimAPI_MakePrism(face, dir, false, false).Shape();
 
         Element_Info element_info;
-        element_info.name  = "part_" + std::to_string(name_index);
-        element_info.color = shape->fill.color;
-        element_info.shape = element_shape;
+        element_info.name     = "part_" + std::to_string(name_index);
+        // Use fill color when available; fall back to stroke color for stroke-only paths.
+        if (shape->fill.type == NSVG_PAINT_COLOR) {
+            element_info.has_fill = true;
+            element_info.color    = shape->fill.color;
+        } else if (shape->stroke.type == NSVG_PAINT_COLOR) {
+            element_info.has_fill = true;
+            element_info.color    = shape->stroke.color;
+        } else {
+            element_info.has_fill = false;
+            element_info.color    = 0u;
+        }
+        element_info.shape    = element_shape;
         element_infos.push_back(element_info);
 
         name_index++;
@@ -381,22 +416,61 @@ bool load_svg(const char *path, Model *model, std::string &message)
         }
     }
 
-    ModelObject *new_object = model->add_object();
-    // new_object->name ?
-    new_object->input_file = path;
-    auto stage_unit3 = stl.size() / LOAD_STEP_STAGE_UNIT_NUM + 1;
-    for (size_t i = 0; i < stl.size(); i++) {
-        // BBS: maybe mesh is empty from step file. Don't add
-        if (stl[i].stats.number_of_facets > 0) {
-            TriangleMesh triangle_mesh;
-            triangle_mesh.from_stl(stl[i]);
-            ModelVolume *new_volume       = new_object->add_volume(std::move(triangle_mesh));
-            new_volume->name              = namedSolids[i].name;
-            new_volume->source.input_file = path;
-            new_volume->source.object_idx = (int) model->objects.size() - 1;
-            new_volume->source.volume_idx = (int) new_object->volumes.size() - 1;
-        }
+    // Group tessellated meshes by fill color, preserving first-appearance order.
+    // Shapes without a solid fill (gradients, no fill) share a sentinel key.
+    constexpr unsigned int NO_FILL_SENTINEL = 0xFFFFFFFFu;
+    std::vector<unsigned int> color_order;
+    std::map<unsigned int, std::vector<size_t>> color_to_indices;
+    for (size_t i = 0; i < namedSolids.size(); i++) {
+        if (stl[i].stats.number_of_facets == 0)
+            continue;
+        unsigned int key = namedSolids[i].has_fill ? (namedSolids[i].color & 0x00FFFFFFu) : NO_FILL_SENTINEL;
+        if (color_to_indices.find(key) == color_to_indices.end())
+            color_order.push_back(key);
+        color_to_indices[key].push_back(i);
     }
+
+    if (color_order.empty())
+        return false;
+
+    ModelObject *new_object = model->add_object();
+    new_object->input_file  = path;
+
+    int extruder_id = 1;
+    for (unsigned int key : color_order) {
+        TriangleMesh group_mesh;
+        for (size_t idx : color_to_indices[key]) {
+            TriangleMesh part_mesh;
+            part_mesh.from_stl(stl[idx]);
+            if (group_mesh.empty())
+                group_mesh = std::move(part_mesh);
+            else
+                group_mesh.merge(part_mesh);
+        }
+        if (group_mesh.empty())
+            continue;
+
+        std::string vol_name;
+        if (key == NO_FILL_SENTINEL) {
+            vol_name = "no_fill";
+        } else {
+            // NanoSVG stores color as R|(G<<8)|(B<<16), so extract bytes in order
+            unsigned int r = (key >>  0) & 0xFF;
+            unsigned int g = (key >>  8) & 0xFF;
+            unsigned int b = (key >> 16) & 0xFF;
+            char buf[16];
+            std::snprintf(buf, sizeof(buf), "#%02X%02X%02X", r, g, b);
+            vol_name = buf;
+        }
+
+        ModelVolume *new_volume       = new_object->add_volume(std::move(group_mesh));
+        new_volume->name              = vol_name;
+        new_volume->source.input_file = path;
+        new_volume->source.object_idx = (int) model->objects.size() - 1;
+        new_volume->source.volume_idx = (int) new_object->volumes.size() - 1;
+        new_volume->config.set("extruder", extruder_id++);
+    }
+
     return true;
 }
 } // namespace Slic3r

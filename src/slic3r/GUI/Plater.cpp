@@ -5466,6 +5466,53 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path>& input_
                 q->model().load_from(model);
                 load_auxiliary_files();
             }
+            // For SVG imports: auto-expand filament slots and set colors from SVG fills.
+            if (boost::algorithm::iends_with(path.string(), ".svg")) {
+                // Build extruder_id -> "#RRGGBB" map from volume names set by the SVG loader.
+                std::map<int, std::string> extruder_colors;
+                for (const ModelObject *o : model.objects) {
+                    for (const auto *vol : o->volumes) {
+                        if (vol->config.option("extruder") && !vol->name.empty() && vol->name[0] == '#') {
+                            int eid = vol->config.extruder();
+                            if (extruder_colors.find(eid) == extruder_colors.end())
+                                extruder_colors[eid] = vol->name;
+                        }
+                    }
+                }
+                if (!extruder_colors.empty()) {
+                    int max_extruder  = extruder_colors.rbegin()->first;
+                    int filament_size = (int) sidebar->combos_filament().size();
+
+                    // Update the first filament slot's color (it already exists).
+                    auto it1 = extruder_colors.find(1);
+                    if (it1 != extruder_colors.end() && filament_size >= 1) {
+                        auto *col_opt = wxGetApp().preset_bundle->project_config.option<ConfigOptionStrings>("filament_colour");
+                        if (col_opt && !col_opt->values.empty())
+                            col_opt->values[0] = it1->second;
+                    }
+
+                    // Add new filament slots for extruders 2..max_extruder.
+                    std::vector<std::string> new_colors;
+                    for (int eid = filament_size + 1; eid <= max_extruder && filament_size < (int) MAXIMUM_EXTRUDER_NUMBER; ++eid) {
+                        auto it = extruder_colors.find(eid);
+                        if (it != extruder_colors.end())
+                            new_colors.push_back(it->second);
+                        else {
+                            wxColour c    = Plater::get_next_color_for_filament();
+                            new_colors.push_back(c.GetAsString(wxC2S_HTML_SYNTAX).ToStdString());
+                        }
+                        ++filament_size;
+                    }
+                    if (!new_colors.empty()) {
+                        int target = std::min((int) sidebar->combos_filament().size() + (int) new_colors.size(),
+                                             (int) MAXIMUM_EXTRUDER_NUMBER);
+                        wxGetApp().preset_bundle->set_num_filaments(target, new_colors);
+                        wxGetApp().plater()->on_filaments_change(target);
+                    }
+                    wxGetApp().get_tab(Preset::TYPE_PRINT)->update();
+                }
+            }
+
             BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ":" << __LINE__ << boost::format(", before load_model_objects, count %1%")%model.objects.size();
             auto loaded_idxs = load_model_objects(model.objects, is_project_file);
             obj_idxs.insert(obj_idxs.end(), loaded_idxs.begin(), loaded_idxs.end());
