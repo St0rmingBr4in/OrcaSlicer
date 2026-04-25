@@ -212,6 +212,10 @@ bool get_svg_profile(const char *path, std::vector<Element_Info> &element_infos,
             path_line_points.push_back(profile_line_points);
         }
 
+        // Save the raw (un-offset) path_line_points so the stroke band can be
+        // built from the original outline after the fill volume is created.
+        auto raw_path_line_points = path_line_points;
+
         if (shape->fill.gradient == nullptr) {
             double scale_size = 1e6;
             std::vector<std::vector<std::pair<gp_Pnt, gp_Pnt>>> new_path_line_points;
@@ -332,6 +336,90 @@ bool get_svg_profile(const char *path, std::vector<Element_Info> &element_infos,
         }
         element_info.shape    = element_shape;
         element_infos.push_back(element_info);
+
+        // Create an additional stroke-outline volume when the shape has both a
+        // solid fill and a visible stroke with a different color.  The outline
+        // band is built from raw_path_line_points (before the fill's offset),
+        // and extruded one z_step higher so it prints on top of the fill.
+        if (shape->fill.type   == NSVG_PAINT_COLOR
+         && shape->stroke.type == NSVG_PAINT_COLOR
+         && shape->strokeWidth > 0.001f
+         && (shape->stroke.color & 0x00FFFFFFu) != (shape->fill.color & 0x00FFFFFFu))
+        {
+            const double scale_s = 1e6;
+            const float  sw      = shape->strokeWidth * (float) scale_s;
+
+            Polygons stroke_polys;
+            bool     any_closed = false;
+            for (const auto &profile : raw_path_line_points) {
+                ClipperLib::Path pt_path;
+                for (const auto &lp : profile)
+                    pt_path.push_back(IntPoint((cInt)(lp.first.X()  * scale_s),
+                                               (cInt)(lp.first.Y()  * scale_s)));
+                pt_path.push_back(IntPoint((cInt)(profile.back().second.X() * scale_s),
+                                           (cInt)(profile.back().second.Y() * scale_s)));
+
+                ClipperLib::Paths out;
+                ClipperLib::ClipperOffset co;
+                if (pt_path.front() == pt_path.back()) {
+                    co.AddPath(pt_path, ClipperLib::jtRound, ClipperLib::etClosedLine);
+                    any_closed = true;
+                } else {
+                    co.AddPath(pt_path, ClipperLib::jtRound, ClipperLib::etOpenRound);
+                }
+                co.Execute(out, sw / 2.0);
+                for (auto &p : out) stroke_polys.emplace_back(Polygon(p));
+            }
+            if (!any_closed)
+                stroke_polys = union_(stroke_polys);
+
+            // Convert offset polygons back to path_line_points for OCCT wires.
+            std::vector<std::vector<std::pair<gp_Pnt, gp_Pnt>>> stroke_lp;
+            for (const auto &poly : stroke_polys) {
+                std::vector<std::pair<gp_Pnt, gp_Pnt>> pll;
+                for (int i = 0; i + 1 < (int) poly.size(); ++i) {
+                    gp_Pnt p1(poly[i][0]   / scale_s, poly[i][1]   / scale_s, 0);
+                    gp_Pnt p2(poly[i+1][0] / scale_s, poly[i+1][1] / scale_s, 0);
+                    pll.push_back({p1, p2});
+                }
+                pll.push_back({ {poly.back()[0]  / scale_s, poly.back()[1]  / scale_s, 0},
+                                 {poly.front()[0] / scale_s, poly.front()[1] / scale_s, 0} });
+                stroke_lp.push_back(std::move(pll));
+            }
+
+            if (!stroke_lp.empty()) {
+                std::vector<TopoDS_Wire> s_wires;
+                double s_max = 0;
+                int    s_idx = 0;
+                for (int i = 0; i < (int) stroke_lp.size(); ++i) {
+                    BRepBuilderAPI_MakeWire wb;
+                    for (const auto &lp : stroke_lp[i])
+                        wb.Add(BRepBuilderAPI_MakeEdge(lp.first, lp.second));
+                    if (!wb.IsDone()) continue;
+                    double a = get_profile_area(stroke_lp[i]);
+                    if (a > s_max) { s_max = a; s_idx = (int) s_wires.size(); }
+                    s_wires.emplace_back(wb.Wire());
+                }
+
+                if (!s_wires.empty()) {
+                    BRepBuilderAPI_MakeFace s_fm(s_wires[s_idx]);
+                    for (int i = 0; i < (int) s_wires.size(); ++i)
+                        if (i != s_idx) s_fm.Add(s_wires[i]);
+
+                    if (s_fm.IsDone()) {
+                        TopoDS_Shape s_shape =
+                            BRepPrimAPI_MakePrism(s_fm.Face(), gp_Vec(0, 0, height + z_step),
+                                                  false, false).Shape();
+                        Element_Info s_info;
+                        s_info.name     = "stroke_" + std::to_string(name_index);
+                        s_info.has_fill = true;
+                        s_info.color    = shape->stroke.color;
+                        s_info.shape    = std::move(s_shape);
+                        element_infos.push_back(std::move(s_info));
+                    }
+                }
+            }
+        }
 
         name_index++;
     }

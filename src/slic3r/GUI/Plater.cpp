@@ -5483,24 +5483,11 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path>& input_
                 }
 
                 if (!unique_colors.empty()) {
-                    // Step 2: ask user how many filaments to create.
                     int n_unique          = (int) unique_colors.size();
                     int current_filaments = (int) sidebar->combos_filament().size();
-                    long answer = wxGetNumberFromUser(
-                        wxString::Format(_L("Found %d unique colors in this SVG.\nHow many filaments would you like to use?"), n_unique),
-                        _L("Number of filaments:"),
-                        _L("SVG Import"),
-                        (long) std::min(n_unique, std::max(current_filaments, 1)),
-                        1L,
-                        (long) std::min(n_unique, (int) MAXIMUM_EXTRUDER_NUMBER),
-                        q
-                    );
-                    // Negative means cancelled — keep all unique colors.
-                    int target_n = (answer <= 0) ? n_unique
-                                                 : (int) std::min(answer, (long) std::min(n_unique, (int) MAXIMUM_EXTRUDER_NUMBER));
+                    int max_n             = std::min(n_unique, (int) MAXIMUM_EXTRUDER_NUMBER);
 
-                    // Step 3: k-means color quantization when target_n < n_unique.
-                    // Colors are represented as float[3] = {R, G, B} in [0,1].
+                    // Color helpers shared by both palette and k-means paths.
                     using RGB3 = std::array<float, 3>;
                     auto parse_hex = [](const std::string &hex) -> RGB3 {
                         unsigned long v = (hex.size() == 7 && hex[0] == '#') ? std::stoul(hex.substr(1), nullptr, 16) : 0;
@@ -5521,75 +5508,174 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path>& input_
                         return dr*dr + dg*dg + db*db;
                     };
 
-                    std::vector<std::string> final_colors; // target_n representative hex colors
-                    std::map<std::string, int> color_remap; // old hex -> new extruder id (1-based)
+                    // Step 2: show a dialog offering two options:
+                    //   (a) auto-select N colors via k-means
+                    //   (b) use a user-supplied color palette
+                    struct SvgColorDlg final : public wxDialog {
+                        wxRadioButton *rad_auto    = nullptr;
+                        wxRadioButton *rad_palette = nullptr;
+                        wxSpinCtrl    *spin_n      = nullptr;
+                        wxTextCtrl    *text_pal    = nullptr;
 
-                    if (target_n >= n_unique) {
-                        // No quantization: keep original colors and assignments.
-                        final_colors = unique_colors;
-                        color_remap  = color_to_eid;
-                    } else {
-                        // Parse all unique colors into float RGB.
-                        std::vector<RGB3> input;
-                        for (const auto &h : unique_colors) input.push_back(parse_hex(h));
+                        SvgColorDlg(wxWindow *parent, int n_unique, int default_n, int max_n)
+                            : wxDialog(parent, wxID_ANY, _L("SVG Import"),
+                                       wxDefaultPosition, wxSize(420, -1),
+                                       wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER)
+                        {
+                            auto *vs = new wxBoxSizer(wxVERTICAL);
+                            vs->AddSpacer(8);
+                            vs->Add(new wxStaticText(this, wxID_ANY,
+                                        wxString::Format(_L("Found %d unique colors in this SVG."), n_unique)),
+                                    0, wxLEFT | wxRIGHT, 16);
+                            vs->AddSpacer(12);
 
-                        // Seed centroids with farthest-first selection (k-means++ style).
-                        std::vector<RGB3> centroids;
-                        centroids.push_back(input[0]);
-                        for (int k = 1; k < target_n; k++) {
-                            float max_d = -1.f; int best = 0;
-                            for (int i = 0; i < (int) input.size(); i++) {
-                                float min_d = std::numeric_limits<float>::max();
+                            // Auto option
+                            rad_auto = new wxRadioButton(this, wxID_ANY,
+                                           _L("Auto-select colors:"),
+                                           wxDefaultPosition, wxDefaultSize, wxRB_GROUP);
+                            auto *hs = new wxBoxSizer(wxHORIZONTAL);
+                            hs->Add(rad_auto, 0, wxALIGN_CENTER_VERTICAL);
+                            hs->AddSpacer(8);
+                            spin_n = new wxSpinCtrl(this, wxID_ANY, wxEmptyString,
+                                           wxDefaultPosition, wxSize(80, -1),
+                                           wxSP_ARROW_KEYS, 1, max_n,
+                                           std::min(default_n, max_n));
+                            hs->Add(spin_n, 0, wxALIGN_CENTER_VERTICAL);
+                            vs->Add(hs, 0, wxLEFT | wxRIGHT, 16);
+                            vs->AddSpacer(10);
+
+                            // Palette option
+                            rad_palette = new wxRadioButton(this, wxID_ANY,
+                                              _L("Use custom color palette (comma-separated hex codes):"));
+                            vs->Add(rad_palette, 0, wxLEFT | wxRIGHT, 16);
+                            vs->AddSpacer(4);
+                            text_pal = new wxTextCtrl(this, wxID_ANY, wxEmptyString,
+                                                      wxDefaultPosition, wxDefaultSize);
+                            text_pal->SetHint(wxT("#FF0000, #00FF00, #0000FF"));
+                            text_pal->Enable(false);
+                            vs->Add(text_pal, 0, wxEXPAND | wxLEFT | wxRIGHT, 16);
+                            vs->AddSpacer(12);
+                            vs->Add(CreateButtonSizer(wxOK | wxCANCEL), 0,
+                                    wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 16);
+                            SetSizerAndFit(vs);
+
+                            rad_auto->Bind(wxEVT_RADIOBUTTON, [this](wxCommandEvent &) {
+                                spin_n->Enable(true); text_pal->Enable(false);
+                            });
+                            rad_palette->Bind(wxEVT_RADIOBUTTON, [this](wxCommandEvent &) {
+                                spin_n->Enable(false); text_pal->Enable(true);
+                            });
+                            rad_auto->SetValue(true);
+                        }
+
+                        bool uses_palette() const { return rad_palette->GetValue(); }
+                        int  num_colors()   const { return spin_n->GetValue(); }
+
+                        std::vector<std::string> palette_colors() const {
+                            std::vector<std::string> out;
+                            wxStringTokenizer tok(text_pal->GetValue(), wxT(",;"));
+                            while (tok.HasMoreTokens()) {
+                                wxString t = tok.GetNextToken().Trim(true).Trim(false).Upper();
+                                if (t.empty()) continue;
+                                if (t[0] != '#') t.Prepend('#');
+                                if (t.length() == 7) out.push_back(t.ToStdString());
+                            }
+                            return out;
+                        }
+                    };
+
+                    // Default: keep all unique colors without remapping.
+                    std::vector<std::string> final_colors = unique_colors;
+                    std::map<std::string, int> color_remap = color_to_eid;
+                    int  target_n  = n_unique;
+                    bool do_remap  = false;
+
+                    SvgColorDlg color_dlg(q, n_unique, std::min(n_unique, std::max(current_filaments, 1)), max_n);
+                    if (color_dlg.ShowModal() == wxID_OK) {
+                        if (color_dlg.uses_palette()) {
+                            // Step 3a: user-supplied palette — nearest-color matching.
+                            auto user_pal = color_dlg.palette_colors();
+                            if (!user_pal.empty()) {
+                                target_n     = (int) user_pal.size();
+                                final_colors = user_pal;
+                                for (int i = 0; i < n_unique; i++) {
+                                    RGB3  ci   = parse_hex(unique_colors[i]);
+                                    float best = std::numeric_limits<float>::max();
+                                    int   bk   = 0;
+                                    for (int k = 0; k < target_n; k++) {
+                                        float d = dist_sq(ci, parse_hex(user_pal[k]));
+                                        if (d < best) { best = d; bk = k; }
+                                    }
+                                    color_remap[unique_colors[i]] = bk + 1;
+                                }
+                                do_remap = true;
+                            }
+                        } else {
+                            // Step 3b: k-means quantization when target_n < n_unique.
+                            target_n = color_dlg.num_colors();
+                            if (target_n < n_unique) {
+                                std::vector<RGB3> input;
+                                for (const auto &h : unique_colors) input.push_back(parse_hex(h));
+
+                                // Seed centroids with farthest-first (k-means++ style).
+                                std::vector<RGB3> centroids;
+                                centroids.push_back(input[0]);
+                                for (int k = 1; k < target_n; k++) {
+                                    float max_d = -1.f; int best = 0;
+                                    for (int i = 0; i < (int) input.size(); i++) {
+                                        float min_d = std::numeric_limits<float>::max();
+                                        for (const auto &c : centroids)
+                                            min_d = std::min(min_d, dist_sq(input[i], c));
+                                        if (min_d > max_d) { max_d = min_d; best = i; }
+                                    }
+                                    centroids.push_back(input[best]);
+                                }
+
+                                std::vector<int> asgn(input.size(), 0);
+                                for (int iter = 0; iter < 20; iter++) {
+                                    for (int i = 0; i < (int) input.size(); i++) {
+                                        float bd = std::numeric_limits<float>::max(); int bk = 0;
+                                        for (int k = 0; k < target_n; k++) {
+                                            float d = dist_sq(input[i], centroids[k]);
+                                            if (d < bd) { bd = d; bk = k; }
+                                        }
+                                        asgn[i] = bk;
+                                    }
+                                    std::vector<RGB3> nc(target_n, {0.f, 0.f, 0.f});
+                                    std::vector<int>  cnt(target_n, 0);
+                                    for (int i = 0; i < (int) input.size(); i++) {
+                                        nc[asgn[i]][0] += input[i][0];
+                                        nc[asgn[i]][1] += input[i][1];
+                                        nc[asgn[i]][2] += input[i][2];
+                                        cnt[asgn[i]]++;
+                                    }
+                                    for (int k = 0; k < target_n; k++)
+                                        if (cnt[k] > 0) {
+                                            centroids[k][0] = nc[k][0] / cnt[k];
+                                            centroids[k][1] = nc[k][1] / cnt[k];
+                                            centroids[k][2] = nc[k][2] / cnt[k];
+                                        }
+                                }
+
+                                final_colors.clear();
                                 for (const auto &c : centroids)
-                                    min_d = std::min(min_d, dist_sq(input[i], c));
-                                if (min_d > max_d) { max_d = min_d; best = i; }
+                                    final_colors.push_back(to_hex(c));
+                                for (int i = 0; i < (int) input.size(); i++)
+                                    color_remap[unique_colors[i]] = asgn[i] + 1;
+                                do_remap = true;
                             }
-                            centroids.push_back(input[best]);
                         }
+                    }
 
-                        // Run k-means iterations.
-                        std::vector<int> asgn(input.size(), 0);
-                        for (int iter = 0; iter < 20; iter++) {
-                            // Assignment step.
-                            for (int i = 0; i < (int) input.size(); i++) {
-                                float bd = std::numeric_limits<float>::max(); int bk = 0;
-                                for (int k = 0; k < target_n; k++) {
-                                    float d = dist_sq(input[i], centroids[k]);
-                                    if (d < bd) { bd = d; bk = k; }
-                                }
-                                asgn[i] = bk;
-                            }
-                            // Update step: recompute centroids as mean of assigned colors.
-                            std::vector<RGB3> nc(target_n, {0.f, 0.f, 0.f});
-                            std::vector<int>  cnt(target_n, 0);
-                            for (int i = 0; i < (int) input.size(); i++) {
-                                nc[asgn[i]][0] += input[i][0];
-                                nc[asgn[i]][1] += input[i][1];
-                                nc[asgn[i]][2] += input[i][2];
-                                cnt[asgn[i]]++;
-                            }
-                            for (int k = 0; k < target_n; k++)
-                                if (cnt[k] > 0) {
-                                    centroids[k][0] = nc[k][0] / cnt[k];
-                                    centroids[k][1] = nc[k][1] / cnt[k];
-                                    centroids[k][2] = nc[k][2] / cnt[k];
-                                }
-                        }
-
-                        // Build final_colors and color_remap from k-means result.
-                        for (const auto &c : centroids)
-                            final_colors.push_back(to_hex(c));
-                        for (int i = 0; i < (int) input.size(); i++)
-                            color_remap[unique_colors[i]] = asgn[i] + 1;
-
-                        // Remap volume names and extruder IDs in the model.
+                    // Step 3c: apply remap to model volumes when quantization was performed.
+                    if (do_remap) {
                         for (ModelObject *o : model.objects) {
                             for (ModelVolume *vol : o->volumes) {
                                 if (!vol->name.empty() && vol->name[0] == '#') {
                                     auto it = color_remap.find(vol->name);
                                     if (it != color_remap.end()) {
-                                        int new_eid  = it->second;
-                                        vol->name    = final_colors[new_eid - 1];
+                                        int new_eid = it->second;
+                                        vol->name   = final_colors[new_eid - 1];
                                         vol->config.set("extruder", new_eid);
                                     }
                                 }
