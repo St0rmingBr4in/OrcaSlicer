@@ -9,6 +9,7 @@
 #include <string>
 
 #include <boost/log/trivial.hpp>
+#include "../ClipperUtils.hpp"
 
 #include "BRepBuilderAPI_MakeWire.hxx"
 #include "BRepBuilderAPI_MakeEdge.hxx"
@@ -138,10 +139,10 @@ bool get_svg_profile(const char *path, std::vector<Element_Info> &element_infos,
     }
 
     int name_index = 1;
-    // Per-shape bounding boxes {xmin,ymin,xmax,ymax} (SVG/mm space) and assigned
+    // Per-shape 2D footprints (Slic3r::Polygons, scaled coords) and assigned
     // extrusion heights, used to determine the height of each subsequent shape.
-    std::vector<std::array<float, 4>> processed_bounds;
-    std::vector<double>               processed_heights;
+    std::vector<Slic3r::Polygons> processed_footprints;
+    std::vector<double>           processed_heights;
 
     for (NSVGshape *shape = svg_data->shapes; shape; shape = shape->next) {
         char *      id     = shape->id;
@@ -283,22 +284,26 @@ bool get_svg_profile(const char *path, std::vector<Element_Info> &element_infos,
         if (wires.empty())
             continue;
 
-        // Use NanoSVG's pre-computed bounding box {xmin,ymin,xmax,ymax} to detect
-        // whether this shape overlaps any earlier shape (lower SVG paint order).
-        std::array<float, 4> curr_bbox = {shape->bounds[0], shape->bounds[1],
-                                          shape->bounds[2], shape->bounds[3]};
+        // Build exact 2D polygon footprint from path_line_points for precise
+        // intersection detection against earlier shapes (lower SVG paint order).
+        Slic3r::Polygons current_footprint;
+        for (const auto &profile : path_line_points) {
+            if (profile.size() < 3) continue;
+            Slic3r::Polygon poly;
+            for (const auto &pt_pair : profile)
+                poly.points.push_back(
+                    Slic3r::Point::new_scale(pt_pair.first.X(), pt_pair.first.Y()));
+            current_footprint.push_back(std::move(poly));
+        }
 
         const double base_height = 10.0;
         const double z_step      = 0.2;
         double height = base_height;
-        for (size_t j = 0; j < processed_bounds.size(); ++j) {
-            const auto &b = processed_bounds[j];
-            bool overlaps = curr_bbox[0] < b[2] && curr_bbox[2] > b[0] &&
-                            curr_bbox[1] < b[3] && curr_bbox[3] > b[1];
-            if (overlaps)
+        for (size_t j = 0; j < processed_footprints.size(); ++j) {
+            if (!Slic3r::intersection(current_footprint, processed_footprints[j]).empty())
                 height = std::max(height, processed_heights[j] + z_step);
         }
-        processed_bounds.push_back(curr_bbox);
+        processed_footprints.push_back(std::move(current_footprint));
         processed_heights.push_back(height);
 
         gp_Vec      dir(0, 0, height);
