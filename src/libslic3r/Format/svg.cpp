@@ -147,6 +147,15 @@ bool get_svg_profile(const char *path, std::vector<Element_Info> &element_infos,
     for (NSVGshape *shape = svg_data->shapes; shape; shape = shape->next) {
         char *      id     = shape->id;
 
+        // Determine which paint types this shape has.
+        const bool has_solid_fill    = (shape->fill.type   == NSVG_PAINT_COLOR);
+        const bool has_gradient_fill = (shape->fill.gradient != nullptr);
+        const bool has_solid_stroke  = (shape->stroke.type == NSVG_PAINT_COLOR
+                                        && shape->strokeWidth > 0.001f);
+        // Skip invisible shapes (no fill, no stroke).
+        if (!has_solid_fill && !has_gradient_fill && !has_solid_stroke)
+            continue;
+
         int interpolation_precision = 10;  // Number of interpolation points
         float step = 1.0f / float(interpolation_precision - 1);
 
@@ -202,8 +211,9 @@ bool get_svg_profile(const char *path, std::vector<Element_Info> &element_infos,
             if (profile_line_points.empty())
                 continue;
 
-            // keep the start and end points of profile connected
-            if (shape->fill.gradient != nullptr)
+            // Close the profile for any filled shape (solid or gradient) so the
+            // polygon is properly connected before OCCT face creation.
+            if (has_solid_fill || has_gradient_fill)
                 profile_line_points.back().second = profile_line_points[0].first;
             
             if (is_profile_self_interaction(profile_line_points))
@@ -216,7 +226,10 @@ bool get_svg_profile(const char *path, std::vector<Element_Info> &element_infos,
         // built from the original outline after the fill volume is created.
         auto raw_path_line_points = path_line_points;
 
-        if (shape->fill.gradient == nullptr) {
+        // ClipperOffset is only needed for stroke-only shapes: it converts the
+        // skeletal path into a solid band with width = strokeWidth.
+        // Solid-fill shapes use the raw closed polygon directly (no offset).
+        if (!has_solid_fill && shape->fill.gradient == nullptr) {
             double scale_size = 1e6;
             std::vector<std::vector<std::pair<gp_Pnt, gp_Pnt>>> new_path_line_points;
             float stroke_width = shape->strokeWidth * scale_size;
