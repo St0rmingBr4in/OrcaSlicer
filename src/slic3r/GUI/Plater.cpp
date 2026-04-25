@@ -5466,41 +5466,151 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path>& input_
                 q->model().load_from(model);
                 load_auxiliary_files();
             }
-            // For SVG imports: auto-expand filament slots and set colors from SVG fills.
+            // For SVG imports: ask for color count, quantize if needed, then expand filament slots.
             if (boost::algorithm::iends_with(path.string(), ".svg")) {
-                // Build extruder_id -> "#RRGGBB" map from volume names set by the SVG loader.
-                std::map<int, std::string> extruder_colors;
+                // Step 1: collect unique fill colors (hex "#RRGGBB") from volume names, in document order.
+                std::vector<std::string> unique_colors;
+                std::map<std::string, int> color_to_eid;
                 for (const ModelObject *o : model.objects) {
-                    for (const auto *vol : o->volumes) {
+                    for (const ModelVolume *vol : o->volumes) {
                         if (vol->config.option("extruder") && !vol->name.empty() && vol->name[0] == '#') {
-                            int eid = vol->config.extruder();
-                            if (extruder_colors.find(eid) == extruder_colors.end())
-                                extruder_colors[eid] = vol->name;
+                            if (color_to_eid.find(vol->name) == color_to_eid.end()) {
+                                color_to_eid[vol->name] = (int) unique_colors.size() + 1;
+                                unique_colors.push_back(vol->name);
+                            }
                         }
                     }
                 }
-                if (!extruder_colors.empty()) {
-                    int max_extruder  = extruder_colors.rbegin()->first;
-                    int filament_size = (int) sidebar->combos_filament().size();
 
-                    // Update the first filament slot's color (it already exists).
-                    auto it1 = extruder_colors.find(1);
-                    if (it1 != extruder_colors.end() && filament_size >= 1) {
-                        auto *col_opt = wxGetApp().preset_bundle->project_config.option<ConfigOptionStrings>("filament_colour");
-                        if (col_opt && !col_opt->values.empty())
-                            col_opt->values[0] = it1->second;
+                if (!unique_colors.empty()) {
+                    // Step 2: ask user how many filaments to create.
+                    int n_unique          = (int) unique_colors.size();
+                    int current_filaments = (int) sidebar->combos_filament().size();
+                    long answer = wxGetNumberFromUser(
+                        wxString::Format(_L("Found %d unique colors in this SVG.\nHow many filaments would you like to use?"), n_unique),
+                        _L("Number of filaments:"),
+                        _L("SVG Import"),
+                        (long) std::min(n_unique, std::max(current_filaments, 1)),
+                        1L,
+                        (long) std::min(n_unique, (int) MAXIMUM_EXTRUDER_NUMBER),
+                        q
+                    );
+                    // Negative means cancelled — keep all unique colors.
+                    int target_n = (answer <= 0) ? n_unique
+                                                 : (int) std::min(answer, (long) std::min(n_unique, (int) MAXIMUM_EXTRUDER_NUMBER));
+
+                    // Step 3: k-means color quantization when target_n < n_unique.
+                    // Colors are represented as float[3] = {R, G, B} in [0,1].
+                    using RGB3 = std::array<float, 3>;
+                    auto parse_hex = [](const std::string &hex) -> RGB3 {
+                        unsigned long v = (hex.size() == 7 && hex[0] == '#') ? std::stoul(hex.substr(1), nullptr, 16) : 0;
+                        return { float((v >> 16) & 0xFF) / 255.f,
+                                 float((v >>  8) & 0xFF) / 255.f,
+                                 float((v >>  0) & 0xFF) / 255.f };
+                    };
+                    auto to_hex = [](const RGB3 &c) -> std::string {
+                        char buf[8];
+                        std::snprintf(buf, sizeof(buf), "#%02X%02X%02X",
+                            (unsigned) (c[0] * 255.f + 0.5f),
+                            (unsigned) (c[1] * 255.f + 0.5f),
+                            (unsigned) (c[2] * 255.f + 0.5f));
+                        return buf;
+                    };
+                    auto dist_sq = [](const RGB3 &a, const RGB3 &b) -> float {
+                        float dr = a[0]-b[0], dg = a[1]-b[1], db = a[2]-b[2];
+                        return dr*dr + dg*dg + db*db;
+                    };
+
+                    std::vector<std::string> final_colors; // target_n representative hex colors
+                    std::map<std::string, int> color_remap; // old hex -> new extruder id (1-based)
+
+                    if (target_n >= n_unique) {
+                        // No quantization: keep original colors and assignments.
+                        final_colors = unique_colors;
+                        color_remap  = color_to_eid;
+                    } else {
+                        // Parse all unique colors into float RGB.
+                        std::vector<RGB3> input;
+                        for (const auto &h : unique_colors) input.push_back(parse_hex(h));
+
+                        // Seed centroids with farthest-first selection (k-means++ style).
+                        std::vector<RGB3> centroids;
+                        centroids.push_back(input[0]);
+                        for (int k = 1; k < target_n; k++) {
+                            float max_d = -1.f; int best = 0;
+                            for (int i = 0; i < (int) input.size(); i++) {
+                                float min_d = std::numeric_limits<float>::max();
+                                for (const auto &c : centroids)
+                                    min_d = std::min(min_d, dist_sq(input[i], c));
+                                if (min_d > max_d) { max_d = min_d; best = i; }
+                            }
+                            centroids.push_back(input[best]);
+                        }
+
+                        // Run k-means iterations.
+                        std::vector<int> asgn(input.size(), 0);
+                        for (int iter = 0; iter < 20; iter++) {
+                            // Assignment step.
+                            for (int i = 0; i < (int) input.size(); i++) {
+                                float bd = std::numeric_limits<float>::max(); int bk = 0;
+                                for (int k = 0; k < target_n; k++) {
+                                    float d = dist_sq(input[i], centroids[k]);
+                                    if (d < bd) { bd = d; bk = k; }
+                                }
+                                asgn[i] = bk;
+                            }
+                            // Update step: recompute centroids as mean of assigned colors.
+                            std::vector<RGB3> nc(target_n, {0.f, 0.f, 0.f});
+                            std::vector<int>  cnt(target_n, 0);
+                            for (int i = 0; i < (int) input.size(); i++) {
+                                nc[asgn[i]][0] += input[i][0];
+                                nc[asgn[i]][1] += input[i][1];
+                                nc[asgn[i]][2] += input[i][2];
+                                cnt[asgn[i]]++;
+                            }
+                            for (int k = 0; k < target_n; k++)
+                                if (cnt[k] > 0) {
+                                    centroids[k][0] = nc[k][0] / cnt[k];
+                                    centroids[k][1] = nc[k][1] / cnt[k];
+                                    centroids[k][2] = nc[k][2] / cnt[k];
+                                }
+                        }
+
+                        // Build final_colors and color_remap from k-means result.
+                        for (const auto &c : centroids)
+                            final_colors.push_back(to_hex(c));
+                        for (int i = 0; i < (int) input.size(); i++)
+                            color_remap[unique_colors[i]] = asgn[i] + 1;
+
+                        // Remap volume names and extruder IDs in the model.
+                        for (ModelObject *o : model.objects) {
+                            for (ModelVolume *vol : o->volumes) {
+                                if (!vol->name.empty() && vol->name[0] == '#') {
+                                    auto it = color_remap.find(vol->name);
+                                    if (it != color_remap.end()) {
+                                        int new_eid  = it->second;
+                                        vol->name    = final_colors[new_eid - 1];
+                                        vol->config.set("extruder", new_eid);
+                                    }
+                                }
+                            }
+                        }
                     }
 
-                    // Add new filament slots for extruders 2..max_extruder.
+                    // Step 4: expand filament slots to match target_n colors.
+                    int filament_size = (int) sidebar->combos_filament().size();
+
+                    // Update the first slot's color (it already exists).
+                    if (filament_size >= 1 && !final_colors.empty()) {
+                        auto *col_opt = wxGetApp().preset_bundle->project_config.option<ConfigOptionStrings>("filament_colour");
+                        if (col_opt && !col_opt->values.empty())
+                            col_opt->values[0] = final_colors[0];
+                    }
+
+                    // Add new slots for filaments 2..target_n.
                     std::vector<std::string> new_colors;
-                    for (int eid = filament_size + 1; eid <= max_extruder && filament_size < (int) MAXIMUM_EXTRUDER_NUMBER; ++eid) {
-                        auto it = extruder_colors.find(eid);
-                        if (it != extruder_colors.end())
-                            new_colors.push_back(it->second);
-                        else {
-                            wxColour c    = Plater::get_next_color_for_filament();
-                            new_colors.push_back(c.GetAsString(wxC2S_HTML_SYNTAX).ToStdString());
-                        }
+                    for (int i = filament_size; i < target_n && filament_size < (int) MAXIMUM_EXTRUDER_NUMBER; ++i) {
+                        new_colors.push_back(final_colors[i]);
                         ++filament_size;
                     }
                     if (!new_colors.empty()) {
