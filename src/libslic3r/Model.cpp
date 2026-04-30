@@ -296,8 +296,13 @@ Model Model::read_from_file(const std::string&                                  
             }*/
         }
     }
-    else if (boost::algorithm::iends_with(input_file, ".svg"))
-        result = load_svg(input_file.c_str(), &model, message);
+    else if (boost::algorithm::iends_with(input_file, ".svg")) {
+        LoadSvgProgressFn svgFn = stlFn ? LoadSvgProgressFn([&stlFn](int current, int total, bool &cancel) {
+            std::string dummy_id, dummy_code;
+            stlFn(current, total, cancel, dummy_id, dummy_code);
+        }) : nullptr;
+        result = load_svg(input_file.c_str(), &model, message, svgFn);
+    }
     //BBS: remove the old .amf.xml files
     //else if (boost::algorithm::iends_with(input_file, ".amf") || boost::algorithm::iends_with(input_file, ".amf.xml"))
     else if (boost::algorithm::iends_with(input_file, ".amf"))

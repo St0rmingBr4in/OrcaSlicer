@@ -125,7 +125,8 @@ double get_profile_area(std::vector<std::pair<gp_Pnt, gp_Pnt>> profile_line_poin
     return abs(area);
 }
 
-bool get_svg_profile(const char *path, std::vector<Element_Info> &element_infos, std::string& message)
+bool get_svg_profile(const char *path, std::vector<Element_Info> &element_infos,
+                     std::string &message, LoadSvgProgressFn progress)
 {
     NSVGimage *svg_data = nullptr;
     svg_data            = nsvgParseFromFile(path, "mm", 96.0f);
@@ -138,6 +139,11 @@ bool get_svg_profile(const char *path, std::vector<Element_Info> &element_infos,
         return false;
     }
 
+    // Count shapes upfront so the progress callback can report 0..total.
+    int total_shapes = 0;
+    for (NSVGshape *s = svg_data->shapes; s; s = s->next) ++total_shapes;
+    int shape_idx = 0;
+
     int name_index = 1;
     // Per-shape 2D footprints (Slic3r::Polygons, scaled coords) and assigned
     // extrusion heights, used to determine the height of each subsequent shape.
@@ -146,6 +152,16 @@ bool get_svg_profile(const char *path, std::vector<Element_Info> &element_infos,
     std::vector<double>               processed_heights;
 
     for (NSVGshape *shape = svg_data->shapes; shape; shape = shape->next) {
+        // Report progress and honour cancellation before each shape.
+        if (progress) {
+            bool cancel = false;
+            progress(++shape_idx, total_shapes, cancel);
+            if (cancel) {
+                nsvgDelete(svg_data);
+                return false;
+            }
+        }
+
         char *      id     = shape->id;
 
         // Determine which paint types this shape has.
@@ -214,8 +230,14 @@ bool get_svg_profile(const char *path, std::vector<Element_Info> &element_infos,
 
             // Close the profile for any filled shape (solid or gradient) so the
             // polygon is properly connected before OCCT face creation.
-            if (has_solid_fill || has_gradient_fill)
-                profile_line_points.back().second = profile_line_points[0].first;
+            // For open paths we add a new closing segment rather than stretching
+            // the last segment's endpoint (which distorts the polygon shape).
+            if (has_solid_fill || has_gradient_fill) {
+                gp_Pnt last_pt  = profile_line_points.back().second;
+                gp_Pnt first_pt = profile_line_points.front().first;
+                if (!is_same_points(last_pt, first_pt))
+                    profile_line_points.push_back({last_pt, first_pt});
+            }
             
             if (is_profile_self_interaction(profile_line_points))
                 BOOST_LOG_TRIVIAL(warning) << "the profile is self interaction.";
@@ -483,10 +505,10 @@ bool get_svg_profile(const char *path, std::vector<Element_Info> &element_infos,
     return true;
 }
 
-bool load_svg(const char *path, Model *model, std::string &message)
+bool load_svg(const char *path, Model *model, std::string &message, LoadSvgProgressFn progress)
 {
     std::vector<Element_Info> namedSolids;
-    if (!get_svg_profile(path, namedSolids, message))
+    if (!get_svg_profile(path, namedSolids, message, progress))
         return false;
 
     std::vector<stl_file> stl;
