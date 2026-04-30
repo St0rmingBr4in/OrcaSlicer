@@ -6,6 +6,7 @@
 #include "nanosvg/nanosvg.h"
 
 #include <map>
+#include <set>
 #include <string>
 
 #include <boost/log/trivial.hpp>
@@ -150,6 +151,10 @@ bool get_svg_profile(const char *path, std::vector<Element_Info> &element_infos,
     std::vector<Slic3r::Polygons>     processed_footprints;
     std::vector<Slic3r::BoundingBox>  processed_bboxes;   // cached for fast pre-filtering
     std::vector<double>               processed_heights;
+    // Tracks which color keys are present at each height level.
+    // Used to enforce MAX_CONCURRENT_COLORS across all shapes.
+    constexpr int MAX_CONCURRENT_COLORS = 4;
+    std::map<double, std::set<unsigned int>> height_to_colors;
 
     for (NSVGshape *shape = svg_data->shapes; shape; shape = shape->next) {
         // Report progress and honour cancellation before each shape.
@@ -172,6 +177,14 @@ bool get_svg_profile(const char *path, std::vector<Element_Info> &element_infos,
         // Skip invisible shapes (no fill, no stroke).
         if (!has_solid_fill && !has_gradient_fill && !has_solid_stroke)
             continue;
+
+        // Color key for concurrent-color tracking: must match what load_svg uses for grouping.
+        // Gradient fills and no-color shapes share a sentinel; everything else uses the raw color.
+        constexpr unsigned int NO_COLOR_SENTINEL = 0xFFFFFFFEu;
+        const unsigned int fill_ckey =
+            has_solid_fill   ? (shape->fill.color  & 0x00FFFFFFu) :
+            has_solid_stroke ? (shape->stroke.color & 0x00FFFFFFu) :
+                               NO_COLOR_SENTINEL;
 
         int interpolation_precision = 10;  // Number of interpolation points
         float step = 1.0f / float(interpolation_precision - 1);
@@ -383,6 +396,18 @@ bool get_svg_profile(const char *path, std::vector<Element_Info> &element_infos,
             if (!Slic3r::intersection(current_footprint, processed_footprints[j]).empty())
                 height = std::max(height, processed_heights[j] + z_step);
         }
+
+        // Enforce the concurrent color limit: if adding this shape's color at the
+        // computed height would exceed MAX_CONCURRENT_COLORS distinct colors at that
+        // height, bump up by z_step until there is room (or the color is already there).
+        while (true) {
+            auto &slot = height_to_colors[height];
+            if (slot.count(fill_ckey) > 0 || (int) slot.size() < MAX_CONCURRENT_COLORS)
+                break;
+            height += z_step;
+        }
+        height_to_colors[height].insert(fill_ckey);
+
         processed_footprints.push_back(std::move(current_footprint));
         processed_bboxes.push_back(curr_bbox);
         processed_heights.push_back(height);
@@ -484,8 +509,20 @@ bool get_svg_profile(const char *path, std::vector<Element_Info> &element_infos,
                         if (i != s_idx) s_fm.Add(s_wires[i]);
 
                     if (s_fm.IsDone()) {
+                        // Find the lowest height >= height+z_step where the stroke
+                        // color still fits within the concurrent color limit.
+                        double stroke_band_height = height + z_step;
+                        const unsigned int stroke_ckey = shape->stroke.color & 0x00FFFFFFu;
+                        while (true) {
+                            auto &slot = height_to_colors[stroke_band_height];
+                            if (slot.count(stroke_ckey) > 0 || (int) slot.size() < MAX_CONCURRENT_COLORS)
+                                break;
+                            stroke_band_height += z_step;
+                        }
+                        height_to_colors[stroke_band_height].insert(stroke_ckey);
+
                         TopoDS_Shape s_shape =
-                            BRepPrimAPI_MakePrism(s_fm.Face(), gp_Vec(0, 0, height + z_step),
+                            BRepPrimAPI_MakePrism(s_fm.Face(), gp_Vec(0, 0, stroke_band_height),
                                                   false, false).Shape();
                         Element_Info s_info;
                         s_info.name     = "stroke_" + std::to_string(name_index);

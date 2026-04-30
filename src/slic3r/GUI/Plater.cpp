@@ -5590,7 +5590,7 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path>& input_
                     int  target_n  = n_unique;
                     bool do_remap  = false;
 
-                    SvgColorDlg color_dlg(q, n_unique, std::min(n_unique, std::max(current_filaments, 1)), max_n);
+                    SvgColorDlg color_dlg(q, n_unique, n_unique, max_n);
                     if (color_dlg.ShowModal() == wxID_OK) {
                         if (color_dlg.uses_palette()) {
                             // Step 3a: user-supplied palette — nearest-color matching.
