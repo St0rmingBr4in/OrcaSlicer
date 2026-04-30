@@ -30,6 +30,10 @@ namespace Slic3r {
 const double STEP_TRANS_CHORD_ERROR = 0.005;
 const double STEP_TRANS_ANGLE_RES   = 1;
 
+// Global: maximum number of distinct fill colors allowed at the same Z-height.
+// Set by the GUI before calling load_svg (default 4).
+int g_svg_max_concurrent_colors = 4;
+
 struct Element_Info
 {
     std::string  name;
@@ -152,8 +156,8 @@ bool get_svg_profile(const char *path, std::vector<Element_Info> &element_infos,
     std::vector<Slic3r::BoundingBox>  processed_bboxes;   // cached for fast pre-filtering
     std::vector<double>               processed_heights;
     // Tracks which color keys are present at each height level.
-    // Used to enforce MAX_CONCURRENT_COLORS across all shapes.
-    constexpr int MAX_CONCURRENT_COLORS = 4;
+    // Used to enforce g_svg_max_concurrent_colors across all shapes.
+    const int MAX_CONCURRENT_COLORS = g_svg_max_concurrent_colors;
     std::map<double, std::set<unsigned int>> height_to_colors;
 
     for (NSVGshape *shape = svg_data->shapes; shape; shape = shape->next) {
@@ -540,6 +544,43 @@ bool get_svg_profile(const char *path, std::vector<Element_Info> &element_infos,
 
     nsvgDelete(svg_data);
     return true;
+}
+
+// Quick pre-scan: parse the SVG and collect unique fill/stroke colors as "#RRGGBB" hex strings,
+// in document order. No geometry is built. Used to populate the import dialog before loading.
+std::vector<std::string> svg_collect_unique_colors(const char *path)
+{
+    NSVGimage *svg_data = nsvgParseFromFile(path, "mm", 96.0f);
+    if (!svg_data) return {};
+
+    constexpr unsigned int NO_COLOR_SENTINEL = 0xFFFFFFFEu;
+    std::vector<std::string> result;
+    std::set<unsigned int>   seen;
+
+    for (NSVGshape *shape = svg_data->shapes; shape; shape = shape->next) {
+        const bool has_solid_fill   = (shape->fill.type   == NSVG_PAINT_COLOR);
+        const bool has_solid_stroke = (shape->stroke.type == NSVG_PAINT_COLOR
+                                       && shape->strokeWidth > 0.001f);
+        if (!has_solid_fill && shape->fill.gradient == nullptr && !has_solid_stroke)
+            continue;
+
+        unsigned int key = has_solid_fill   ? (shape->fill.color   & 0x00FFFFFFu) :
+                           has_solid_stroke  ? (shape->stroke.color & 0x00FFFFFFu) :
+                                               NO_COLOR_SENTINEL;
+        if (key == NO_COLOR_SENTINEL) continue;
+        if (!seen.insert(key).second)  continue;
+
+        // NanoSVG: R|(G<<8)|(B<<16)
+        unsigned int r = (key >>  0) & 0xFF;
+        unsigned int g = (key >>  8) & 0xFF;
+        unsigned int b = (key >> 16) & 0xFF;
+        char buf[8];
+        std::snprintf(buf, sizeof(buf), "#%02X%02X%02X", r, g, b);
+        result.push_back(buf);
+    }
+
+    nsvgDelete(svg_data);
+    return result;
 }
 
 bool load_svg(const char *path, Model *model, std::string &message, LoadSvgProgressFn progress)

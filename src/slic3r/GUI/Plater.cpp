@@ -50,6 +50,7 @@
 #include "libslic3r/Format/STL.hpp"
 #include "libslic3r/Format/STEP.hpp"
 #include "libslic3r/Format/AMF.hpp"
+#include "libslic3r/Format/svg.hpp"
 //#include "libslic3r/Format/3mf.hpp"
 #include "libslic3r/Format/bbs_3mf.hpp"
 #include "libslic3r/GCode/ThumbnailData.hpp"
@@ -4777,6 +4778,216 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path>& input_
         if (load_config) strategy = strategy | LoadStrategy::CheckVersion;
         bool is_project_file = false;
         BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(": is_project_file %1%, type_3mf %2%") % is_project_file % type_3mf;
+
+        // For SVG imports: pre-scan colors and show settings dialog BEFORE geometry is built.
+        std::vector<std::string> svg_import_colors;
+        std::vector<std::string> svg_final_colors;
+        std::map<std::string, int> svg_color_remap;
+        bool svg_do_remap = false;
+        int  svg_target_n = 0;
+
+        if (boost::algorithm::iends_with(path.string(), ".svg")) {
+            svg_import_colors = Slic3r::svg_collect_unique_colors(path.string().c_str());
+
+            if (!svg_import_colors.empty()) {
+                int n_unique = (int) svg_import_colors.size();
+                int max_n    = std::min(n_unique, (int) MAXIMUM_EXTRUDER_NUMBER);
+
+                using RGB3 = std::array<float, 3>;
+                auto parse_hex_pre = [](const std::string &hex) -> RGB3 {
+                    unsigned long v = (hex.size() == 7 && hex[0] == '#')
+                                      ? std::stoul(hex.substr(1), nullptr, 16) : 0;
+                    return { float((v >> 16) & 0xFF) / 255.f,
+                             float((v >>  8) & 0xFF) / 255.f,
+                             float((v >>  0) & 0xFF) / 255.f };
+                };
+                auto to_hex_pre = [](const RGB3 &c) -> std::string {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "#%02X%02X%02X",
+                        (unsigned)(c[0]*255.f+0.5f),
+                        (unsigned)(c[1]*255.f+0.5f),
+                        (unsigned)(c[2]*255.f+0.5f));
+                    return buf;
+                };
+                auto dist_sq_pre = [](const RGB3 &a, const RGB3 &b) -> float {
+                    float dr=a[0]-b[0], dg=a[1]-b[1], db=a[2]-b[2];
+                    return dr*dr+dg*dg+db*db;
+                };
+
+                struct SvgImportDlg final : public wxDialog {
+                    wxSpinCtrl    *spin_concurrent = nullptr;
+                    wxSpinCtrl    *spin_colors     = nullptr;
+                    wxTextCtrl    *text_pal        = nullptr;
+                    wxRadioButton *rad_auto        = nullptr;
+                    wxRadioButton *rad_palette     = nullptr;
+
+                    SvgImportDlg(wxWindow *parent, int n_unique, int max_n, int default_concurrent)
+                        : wxDialog(parent, wxID_ANY, _L("SVG Import Settings"),
+                                   wxDefaultPosition, wxSize(440, -1),
+                                   wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER)
+                    {
+                        auto *vs = new wxBoxSizer(wxVERTICAL);
+                        vs->AddSpacer(8);
+                        vs->Add(new wxStaticText(this, wxID_ANY,
+                                    wxString::Format(_L("Found %d unique colors in this SVG."), n_unique)),
+                                0, wxLEFT | wxRIGHT, 16);
+                        vs->AddSpacer(12);
+
+                        // Max concurrent colors per layer
+                        {
+                            auto *hs = new wxBoxSizer(wxHORIZONTAL);
+                            hs->Add(new wxStaticText(this, wxID_ANY,
+                                        _L("Max concurrent colors per layer:")),
+                                    0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 8);
+                            spin_concurrent = new wxSpinCtrl(this, wxID_ANY, wxEmptyString,
+                                wxDefaultPosition, wxSize(80, -1),
+                                wxSP_ARROW_KEYS, 1, (int)MAXIMUM_EXTRUDER_NUMBER,
+                                std::min(default_concurrent, (int)MAXIMUM_EXTRUDER_NUMBER));
+                            hs->Add(spin_concurrent, 0, wxALIGN_CENTER_VERTICAL);
+                            vs->Add(hs, 0, wxLEFT | wxRIGHT, 16);
+                        }
+                        vs->AddSpacer(12);
+
+                        // Color count / quantization
+                        rad_auto = new wxRadioButton(this, wxID_ANY,
+                            _L("Auto-select colors:"),
+                            wxDefaultPosition, wxDefaultSize, wxRB_GROUP);
+                        auto *hs2 = new wxBoxSizer(wxHORIZONTAL);
+                        hs2->Add(rad_auto, 0, wxALIGN_CENTER_VERTICAL);
+                        hs2->AddSpacer(8);
+                        spin_colors = new wxSpinCtrl(this, wxID_ANY, wxEmptyString,
+                            wxDefaultPosition, wxSize(80, -1),
+                            wxSP_ARROW_KEYS, 1, max_n, std::min(n_unique, max_n));
+                        hs2->Add(spin_colors, 0, wxALIGN_CENTER_VERTICAL);
+                        vs->Add(hs2, 0, wxLEFT | wxRIGHT, 16);
+                        vs->AddSpacer(10);
+
+                        rad_palette = new wxRadioButton(this, wxID_ANY,
+                            _L("Use custom color palette (comma-separated hex codes):"));
+                        vs->Add(rad_palette, 0, wxLEFT | wxRIGHT, 16);
+                        vs->AddSpacer(4);
+                        text_pal = new wxTextCtrl(this, wxID_ANY, wxEmptyString,
+                            wxDefaultPosition, wxDefaultSize);
+                        text_pal->SetHint(wxT("#FF0000, #00FF00, #0000FF"));
+                        text_pal->Enable(false);
+                        vs->Add(text_pal, 0, wxEXPAND | wxLEFT | wxRIGHT, 16);
+                        vs->AddSpacer(12);
+                        vs->Add(CreateButtonSizer(wxOK | wxCANCEL), 0,
+                                wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 16);
+                        SetSizerAndFit(vs);
+
+                        rad_auto->Bind(wxEVT_RADIOBUTTON, [this](wxCommandEvent &) {
+                            spin_colors->Enable(true); text_pal->Enable(false);
+                        });
+                        rad_palette->Bind(wxEVT_RADIOBUTTON, [this](wxCommandEvent &) {
+                            spin_colors->Enable(false); text_pal->Enable(true);
+                        });
+                        rad_auto->SetValue(true);
+                    }
+
+                    int  max_concurrent() const { return spin_concurrent->GetValue(); }
+                    bool uses_palette()   const { return rad_palette->GetValue(); }
+                    int  num_colors()     const { return spin_colors->GetValue(); }
+
+                    std::vector<std::string> palette_colors() const {
+                        std::vector<std::string> out;
+                        wxStringTokenizer tok(text_pal->GetValue(), wxT(",;"));
+                        while (tok.HasMoreTokens()) {
+                            wxString t = tok.GetNextToken().Trim(true).Trim(false).Upper();
+                            if (t.empty()) continue;
+                            if (t[0] != '#') t.Prepend('#');
+                            if (t.length() == 7) out.push_back(t.ToStdString());
+                        }
+                        return out;
+                    }
+                };
+
+                SvgImportDlg import_dlg(q, n_unique, max_n,
+                                        Slic3r::g_svg_max_concurrent_colors);
+                if (import_dlg.ShowModal() != wxID_OK) {
+                    is_user_cancel = true;
+                    continue;
+                }
+
+                Slic3r::g_svg_max_concurrent_colors = import_dlg.max_concurrent();
+
+                // Build final_colors and remap (identity by default).
+                svg_final_colors = svg_import_colors;
+                for (int ci = 0; ci < n_unique; ci++)
+                    svg_color_remap[svg_import_colors[ci]] = ci + 1;
+                svg_target_n = n_unique;
+
+                if (import_dlg.uses_palette()) {
+                    auto user_pal = import_dlg.palette_colors();
+                    if (!user_pal.empty()) {
+                        svg_target_n     = (int) user_pal.size();
+                        svg_final_colors = user_pal;
+                        for (int ii = 0; ii < n_unique; ii++) {
+                            RGB3  ci   = parse_hex_pre(svg_import_colors[ii]);
+                            float best = std::numeric_limits<float>::max();
+                            int   bk   = 0;
+                            for (int k = 0; k < svg_target_n; k++) {
+                                float d = dist_sq_pre(ci, parse_hex_pre(user_pal[k]));
+                                if (d < best) { best = d; bk = k; }
+                            }
+                            svg_color_remap[svg_import_colors[ii]] = bk + 1;
+                        }
+                        svg_do_remap = true;
+                    }
+                } else {
+                    int chosen_n = import_dlg.num_colors();
+                    if (chosen_n < n_unique) {
+                        std::vector<RGB3> input;
+                        for (const auto &h : svg_import_colors) input.push_back(parse_hex_pre(h));
+                        std::vector<RGB3> centroids;
+                        centroids.push_back(input[0]);
+                        for (int k = 1; k < chosen_n; k++) {
+                            float max_d = -1.f; int best = 0;
+                            for (int i2 = 0; i2 < (int)input.size(); i2++) {
+                                float min_d = std::numeric_limits<float>::max();
+                                for (const auto &c : centroids)
+                                    min_d = std::min(min_d, dist_sq_pre(input[i2], c));
+                                if (min_d > max_d) { max_d = min_d; best = i2; }
+                            }
+                            centroids.push_back(input[best]);
+                        }
+                        std::vector<int> asgn(input.size(), 0);
+                        for (int iter = 0; iter < 20; iter++) {
+                            for (int i2 = 0; i2 < (int)input.size(); i2++) {
+                                float bd = std::numeric_limits<float>::max(); int bk = 0;
+                                for (int k = 0; k < chosen_n; k++) {
+                                    float d = dist_sq_pre(input[i2], centroids[k]);
+                                    if (d < bd) { bd = d; bk = k; }
+                                }
+                                asgn[i2] = bk;
+                            }
+                            std::vector<RGB3> nc(chosen_n, {0.f,0.f,0.f});
+                            std::vector<int>  cnt(chosen_n, 0);
+                            for (int i2 = 0; i2 < (int)input.size(); i2++) {
+                                nc[asgn[i2]][0] += input[i2][0];
+                                nc[asgn[i2]][1] += input[i2][1];
+                                nc[asgn[i2]][2] += input[i2][2];
+                                cnt[asgn[i2]]++;
+                            }
+                            for (int k = 0; k < chosen_n; k++)
+                                if (cnt[k] > 0) {
+                                    centroids[k][0] = nc[k][0] / cnt[k];
+                                    centroids[k][1] = nc[k][1] / cnt[k];
+                                    centroids[k][2] = nc[k][2] / cnt[k];
+                                }
+                        }
+                        svg_target_n = chosen_n;
+                        svg_final_colors.clear();
+                        for (const auto &c : centroids)
+                            svg_final_colors.push_back(to_hex_pre(c));
+                        for (int i2 = 0; i2 < (int)input.size(); i2++)
+                            svg_color_remap[svg_import_colors[i2]] = asgn[i2] + 1;
+                        svg_do_remap = true;
+                    }
+                }
+            }
+        }
+
         try {
             if (type_3mf) {
                 DynamicPrintConfig config;
@@ -5466,282 +5677,79 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path>& input_
                 q->model().load_from(model);
                 load_auxiliary_files();
             }
-            // For SVG imports: ask for color count, quantize if needed, then expand filament slots.
-            if (boost::algorithm::iends_with(path.string(), ".svg")) {
-                // Step 1: collect unique fill colors (hex "#RRGGBB") from volume names, in document order.
-                std::vector<std::string> unique_colors;
-                std::map<std::string, int> color_to_eid;
-                for (const ModelObject *o : model.objects) {
-                    for (const ModelVolume *vol : o->volumes) {
-                        if (vol->config.option("extruder") && !vol->name.empty() && vol->name[0] == '#') {
-                            if (color_to_eid.find(vol->name) == color_to_eid.end()) {
-                                color_to_eid[vol->name] = (int) unique_colors.size() + 1;
-                                unique_colors.push_back(vol->name);
+            // For SVG imports: apply pre-computed color remap, update filament slots, add pauses.
+            if (boost::algorithm::iends_with(path.string(), ".svg") && svg_target_n > 0) {
+                // Apply extruder remap to volumes (keep original SVG color as volume name).
+                if (svg_do_remap) {
+                    for (ModelObject *o : model.objects) {
+                        for (ModelVolume *vol : o->volumes) {
+                            if (!vol->name.empty() && vol->name[0] == '#') {
+                                auto it = svg_color_remap.find(vol->name);
+                                if (it != svg_color_remap.end())
+                                    vol->config.set("extruder", it->second);
                             }
                         }
                     }
                 }
 
-                if (!unique_colors.empty()) {
-                    int n_unique          = (int) unique_colors.size();
-                    int current_filaments = (int) sidebar->combos_filament().size();
-                    int max_n             = std::min(n_unique, (int) MAXIMUM_EXTRUDER_NUMBER);
-
-                    // Color helpers shared by both palette and k-means paths.
-                    using RGB3 = std::array<float, 3>;
-                    auto parse_hex = [](const std::string &hex) -> RGB3 {
-                        unsigned long v = (hex.size() == 7 && hex[0] == '#') ? std::stoul(hex.substr(1), nullptr, 16) : 0;
-                        return { float((v >> 16) & 0xFF) / 255.f,
-                                 float((v >>  8) & 0xFF) / 255.f,
-                                 float((v >>  0) & 0xFF) / 255.f };
-                    };
-                    auto to_hex = [](const RGB3 &c) -> std::string {
-                        char buf[8];
-                        std::snprintf(buf, sizeof(buf), "#%02X%02X%02X",
-                            (unsigned) (c[0] * 255.f + 0.5f),
-                            (unsigned) (c[1] * 255.f + 0.5f),
-                            (unsigned) (c[2] * 255.f + 0.5f));
-                        return buf;
-                    };
-                    auto dist_sq = [](const RGB3 &a, const RGB3 &b) -> float {
-                        float dr = a[0]-b[0], dg = a[1]-b[1], db = a[2]-b[2];
-                        return dr*dr + dg*dg + db*db;
-                    };
-
-                    // Step 2: show a dialog offering two options:
-                    //   (a) auto-select N colors via k-means
-                    //   (b) use a user-supplied color palette
-                    struct SvgColorDlg final : public wxDialog {
-                        wxRadioButton *rad_auto    = nullptr;
-                        wxRadioButton *rad_palette = nullptr;
-                        wxSpinCtrl    *spin_n      = nullptr;
-                        wxTextCtrl    *text_pal    = nullptr;
-
-                        SvgColorDlg(wxWindow *parent, int n_unique, int default_n, int max_n)
-                            : wxDialog(parent, wxID_ANY, _L("SVG Import"),
-                                       wxDefaultPosition, wxSize(420, -1),
-                                       wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER)
-                        {
-                            auto *vs = new wxBoxSizer(wxVERTICAL);
-                            vs->AddSpacer(8);
-                            vs->Add(new wxStaticText(this, wxID_ANY,
-                                        wxString::Format(_L("Found %d unique colors in this SVG."), n_unique)),
-                                    0, wxLEFT | wxRIGHT, 16);
-                            vs->AddSpacer(12);
-
-                            // Auto option
-                            rad_auto = new wxRadioButton(this, wxID_ANY,
-                                           _L("Auto-select colors:"),
-                                           wxDefaultPosition, wxDefaultSize, wxRB_GROUP);
-                            auto *hs = new wxBoxSizer(wxHORIZONTAL);
-                            hs->Add(rad_auto, 0, wxALIGN_CENTER_VERTICAL);
-                            hs->AddSpacer(8);
-                            spin_n = new wxSpinCtrl(this, wxID_ANY, wxEmptyString,
-                                           wxDefaultPosition, wxSize(80, -1),
-                                           wxSP_ARROW_KEYS, 1, max_n,
-                                           std::min(default_n, max_n));
-                            hs->Add(spin_n, 0, wxALIGN_CENTER_VERTICAL);
-                            vs->Add(hs, 0, wxLEFT | wxRIGHT, 16);
-                            vs->AddSpacer(10);
-
-                            // Palette option
-                            rad_palette = new wxRadioButton(this, wxID_ANY,
-                                              _L("Use custom color palette (comma-separated hex codes):"));
-                            vs->Add(rad_palette, 0, wxLEFT | wxRIGHT, 16);
-                            vs->AddSpacer(4);
-                            text_pal = new wxTextCtrl(this, wxID_ANY, wxEmptyString,
-                                                      wxDefaultPosition, wxDefaultSize);
-                            text_pal->SetHint(wxT("#FF0000, #00FF00, #0000FF"));
-                            text_pal->Enable(false);
-                            vs->Add(text_pal, 0, wxEXPAND | wxLEFT | wxRIGHT, 16);
-                            vs->AddSpacer(12);
-                            vs->Add(CreateButtonSizer(wxOK | wxCANCEL), 0,
-                                    wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 16);
-                            SetSizerAndFit(vs);
-
-                            rad_auto->Bind(wxEVT_RADIOBUTTON, [this](wxCommandEvent &) {
-                                spin_n->Enable(true); text_pal->Enable(false);
-                            });
-                            rad_palette->Bind(wxEVT_RADIOBUTTON, [this](wxCommandEvent &) {
-                                spin_n->Enable(false); text_pal->Enable(true);
-                            });
-                            rad_auto->SetValue(true);
-                        }
-
-                        bool uses_palette() const { return rad_palette->GetValue(); }
-                        int  num_colors()   const { return spin_n->GetValue(); }
-
-                        std::vector<std::string> palette_colors() const {
-                            std::vector<std::string> out;
-                            wxStringTokenizer tok(text_pal->GetValue(), wxT(",;"));
-                            while (tok.HasMoreTokens()) {
-                                wxString t = tok.GetNextToken().Trim(true).Trim(false).Upper();
-                                if (t.empty()) continue;
-                                if (t[0] != '#') t.Prepend('#');
-                                if (t.length() == 7) out.push_back(t.ToStdString());
-                            }
-                            return out;
-                        }
-                    };
-
-                    // Default: keep all unique colors without remapping.
-                    std::vector<std::string> final_colors = unique_colors;
-                    std::map<std::string, int> color_remap = color_to_eid;
-                    int  target_n  = n_unique;
-                    bool do_remap  = false;
-
-                    SvgColorDlg color_dlg(q, n_unique, n_unique, max_n);
-                    if (color_dlg.ShowModal() == wxID_OK) {
-                        if (color_dlg.uses_palette()) {
-                            // Step 3a: user-supplied palette — nearest-color matching.
-                            auto user_pal = color_dlg.palette_colors();
-                            if (!user_pal.empty()) {
-                                target_n     = (int) user_pal.size();
-                                final_colors = user_pal;
-                                for (int i = 0; i < n_unique; i++) {
-                                    RGB3  ci   = parse_hex(unique_colors[i]);
-                                    float best = std::numeric_limits<float>::max();
-                                    int   bk   = 0;
-                                    for (int k = 0; k < target_n; k++) {
-                                        float d = dist_sq(ci, parse_hex(user_pal[k]));
-                                        if (d < best) { best = d; bk = k; }
-                                    }
-                                    color_remap[unique_colors[i]] = bk + 1;
-                                }
-                                do_remap = true;
-                            }
-                        } else {
-                            // Step 3b: k-means quantization when target_n < n_unique.
-                            target_n = color_dlg.num_colors();
-                            if (target_n < n_unique) {
-                                std::vector<RGB3> input;
-                                for (const auto &h : unique_colors) input.push_back(parse_hex(h));
-
-                                // Seed centroids with farthest-first (k-means++ style).
-                                std::vector<RGB3> centroids;
-                                centroids.push_back(input[0]);
-                                for (int k = 1; k < target_n; k++) {
-                                    float max_d = -1.f; int best = 0;
-                                    for (int i = 0; i < (int) input.size(); i++) {
-                                        float min_d = std::numeric_limits<float>::max();
-                                        for (const auto &c : centroids)
-                                            min_d = std::min(min_d, dist_sq(input[i], c));
-                                        if (min_d > max_d) { max_d = min_d; best = i; }
-                                    }
-                                    centroids.push_back(input[best]);
-                                }
-
-                                std::vector<int> asgn(input.size(), 0);
-                                for (int iter = 0; iter < 20; iter++) {
-                                    for (int i = 0; i < (int) input.size(); i++) {
-                                        float bd = std::numeric_limits<float>::max(); int bk = 0;
-                                        for (int k = 0; k < target_n; k++) {
-                                            float d = dist_sq(input[i], centroids[k]);
-                                            if (d < bd) { bd = d; bk = k; }
-                                        }
-                                        asgn[i] = bk;
-                                    }
-                                    std::vector<RGB3> nc(target_n, {0.f, 0.f, 0.f});
-                                    std::vector<int>  cnt(target_n, 0);
-                                    for (int i = 0; i < (int) input.size(); i++) {
-                                        nc[asgn[i]][0] += input[i][0];
-                                        nc[asgn[i]][1] += input[i][1];
-                                        nc[asgn[i]][2] += input[i][2];
-                                        cnt[asgn[i]]++;
-                                    }
-                                    for (int k = 0; k < target_n; k++)
-                                        if (cnt[k] > 0) {
-                                            centroids[k][0] = nc[k][0] / cnt[k];
-                                            centroids[k][1] = nc[k][1] / cnt[k];
-                                            centroids[k][2] = nc[k][2] / cnt[k];
-                                        }
-                                }
-
-                                final_colors.clear();
-                                for (const auto &c : centroids)
-                                    final_colors.push_back(to_hex(c));
-                                for (int i = 0; i < (int) input.size(); i++)
-                                    color_remap[unique_colors[i]] = asgn[i] + 1;
-                                do_remap = true;
-                            }
-                        }
-                    }
-
-                    // Step 3c: apply remap to model volumes when quantization was performed.
-                    if (do_remap) {
-                        for (ModelObject *o : model.objects) {
-                            for (ModelVolume *vol : o->volumes) {
-                                if (!vol->name.empty() && vol->name[0] == '#') {
-                                    auto it = color_remap.find(vol->name);
-                                    if (it != color_remap.end()) {
-                                        int new_eid = it->second;
-                                        vol->name   = final_colors[new_eid - 1];
-                                        vol->config.set("extruder", new_eid);
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // Step 4: expand filament slots to match target_n colors.
-                    int filament_size = (int) sidebar->combos_filament().size();
-
-                    // Update the first slot's color (it already exists).
-                    if (filament_size >= 1 && !final_colors.empty()) {
-                        auto *col_opt = wxGetApp().preset_bundle->project_config.option<ConfigOptionStrings>("filament_colour");
-                        if (col_opt && !col_opt->values.empty())
-                            col_opt->values[0] = final_colors[0];
-                    }
-
-                    // Add new slots for filaments 2..target_n.
+                // Expand filament slots to match svg_target_n and update ALL slot colors.
+                int filament_size = (int) sidebar->combos_filament().size();
+                if (filament_size < svg_target_n) {
+                    // Add new slots for filaments (filament_size+1)..svg_target_n.
                     std::vector<std::string> new_colors;
-                    for (int i = filament_size; i < target_n && filament_size < (int) MAXIMUM_EXTRUDER_NUMBER; ++i) {
-                        new_colors.push_back(final_colors[i]);
-                        ++filament_size;
-                    }
+                    for (int i = filament_size; i < svg_target_n && i < (int) MAXIMUM_EXTRUDER_NUMBER; ++i)
+                        new_colors.push_back(svg_final_colors[i]);
                     if (!new_colors.empty()) {
-                        int target = std::min((int) sidebar->combos_filament().size() + (int) new_colors.size(),
-                                             (int) MAXIMUM_EXTRUDER_NUMBER);
+                        int target = std::min(filament_size + (int) new_colors.size(), (int) MAXIMUM_EXTRUDER_NUMBER);
                         wxGetApp().preset_bundle->set_num_filaments(target, new_colors);
                         wxGetApp().plater()->on_filaments_change(target);
+                        filament_size = target;
                     }
-                    wxGetApp().get_tab(Preset::TYPE_PRINT)->update();
+                }
+                // Update colors for all existing slots 0..min(svg_target_n,filament_size)-1.
+                {
+                    auto *col_opt = wxGetApp().preset_bundle->project_config.option<ConfigOptionStrings>("filament_colour");
+                    if (col_opt) {
+                        int n_update = std::min(svg_target_n, (int) col_opt->values.size());
+                        for (int i = 0; i < n_update; i++)
+                            col_opt->values[i] = svg_final_colors[i];
+                    }
+                }
+                wxGetApp().get_tab(Preset::TYPE_PRINT)->update();
 
-                    // Compute pause Z levels: pause before each height level that
-                    // introduces new extruder colors (requires a filament swap).
-                    {
-                        std::map<double, std::set<int>> z_to_extruders;
-                        for (const ModelObject *o : model.objects) {
-                            for (const ModelVolume *vol : o->volumes) {
-                                auto *ext_opt = vol->config.option<ConfigOptionInt>("extruder");
-                                if (!ext_opt || ext_opt->value <= 0) continue;
-                                // Round max_z to 3 decimal places to group floating-point heights.
-                                double max_z = std::round(vol->mesh().bounding_box().max(2) * 1000.0) / 1000.0;
-                                z_to_extruders[max_z].insert(ext_opt->value);
-                            }
+                // Insert pause G-codes at Z levels where new extruder colors first appear.
+                {
+                    std::map<double, std::set<int>> z_to_extruders;
+                    for (const ModelObject *o : model.objects) {
+                        for (const ModelVolume *vol : o->volumes) {
+                            if (!vol->config.has("extruder")) continue;
+                            int ext_id = vol->config.extruder();
+                            if (ext_id <= 0) continue;
+                            double max_z = std::round(vol->mesh().bounding_box().max(2) * 1000.0) / 1000.0;
+                            z_to_extruders[max_z].insert(ext_id);
                         }
-                        if (z_to_extruders.size() > 1) {
-                            std::set<int> seen;
-                            bool          first = true;
-                            int plate_idx = partplate_list.get_curr_plate_index();
-                            auto &gcodes  = this->model.plates_custom_gcodes[plate_idx].gcodes;
-                            for (const auto &[z, extruders] : z_to_extruders) {
-                                bool has_new = false;
-                                for (int e : extruders)
-                                    if (seen.insert(e).second) has_new = true;
-                                if (!first && has_new) {
-                                    CustomGCode::Item pause;
-                                    pause.print_z  = z;
-                                    pause.type     = CustomGCode::PausePrint;
-                                    pause.extruder = 0;
-                                    pause.color    = "";
-                                    pause.extra    = "Swap filaments for next color layer";
-                                    gcodes.push_back(std::move(pause));
-                                }
-                                first = false;
+                    }
+                    if (z_to_extruders.size() > 1) {
+                        std::set<int> seen;
+                        bool          first = true;
+                        int plate_idx = partplate_list.get_curr_plate_index();
+                        auto &gcodes  = this->model.plates_custom_gcodes[plate_idx].gcodes;
+                        for (const auto &[z, extruders] : z_to_extruders) {
+                            bool has_new = false;
+                            for (int e : extruders)
+                                if (seen.insert(e).second) has_new = true;
+                            if (!first && has_new) {
+                                CustomGCode::Item pause;
+                                pause.print_z  = z;
+                                pause.type     = CustomGCode::PausePrint;
+                                pause.extruder = 0;
+                                pause.color    = "";
+                                pause.extra    = "Swap filaments for next color layer";
+                                gcodes.push_back(std::move(pause));
                             }
-                            std::sort(gcodes.begin(), gcodes.end());
+                            first = false;
                         }
+                        std::sort(gcodes.begin(), gcodes.end());
                     }
                 }
             }
