@@ -5706,6 +5706,43 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path>& input_
                         wxGetApp().plater()->on_filaments_change(target);
                     }
                     wxGetApp().get_tab(Preset::TYPE_PRINT)->update();
+
+                    // Compute pause Z levels: pause before each height level that
+                    // introduces new extruder colors (requires a filament swap).
+                    {
+                        std::map<double, std::set<int>> z_to_extruders;
+                        for (const ModelObject *o : model.objects) {
+                            for (const ModelVolume *vol : o->volumes) {
+                                auto *ext_opt = vol->config.option<ConfigOptionInt>("extruder");
+                                if (!ext_opt || ext_opt->value <= 0) continue;
+                                // Round max_z to 3 decimal places to group floating-point heights.
+                                double max_z = std::round(vol->mesh().bounding_box().max(2) * 1000.0) / 1000.0;
+                                z_to_extruders[max_z].insert(ext_opt->value);
+                            }
+                        }
+                        if (z_to_extruders.size() > 1) {
+                            std::set<int> seen;
+                            bool          first = true;
+                            int plate_idx = partplate_list.get_curr_plate_index();
+                            auto &gcodes  = this->model.plates_custom_gcodes[plate_idx].gcodes;
+                            for (const auto &[z, extruders] : z_to_extruders) {
+                                bool has_new = false;
+                                for (int e : extruders)
+                                    if (seen.insert(e).second) has_new = true;
+                                if (!first && has_new) {
+                                    CustomGCode::Item pause;
+                                    pause.print_z  = z;
+                                    pause.type     = CustomGCode::PausePrint;
+                                    pause.extruder = 0;
+                                    pause.color    = "";
+                                    pause.extra    = "Swap filaments for next color layer";
+                                    gcodes.push_back(std::move(pause));
+                                }
+                                first = false;
+                            }
+                            std::sort(gcodes.begin(), gcodes.end());
+                        }
+                    }
                 }
             }
 
