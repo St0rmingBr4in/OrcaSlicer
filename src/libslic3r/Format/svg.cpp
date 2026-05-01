@@ -32,7 +32,11 @@ const double STEP_TRANS_ANGLE_RES   = 1;
 
 // Global: maximum number of distinct fill colors allowed at the same Z-height.
 // Set by the GUI before calling load_svg (default 4).
-int g_svg_max_concurrent_colors = 4;
+int    g_svg_max_concurrent_colors = 4;
+// Base extrusion height (mm) for the first color layer (default 10 mm).
+double g_svg_base_height           = 10.0;
+// Z increment (mm) between stacked color layers (default 0.2 mm).
+double g_svg_z_step                = 0.2;
 
 struct Element_Info
 {
@@ -390,8 +394,8 @@ bool get_svg_profile(const char *path, std::vector<Element_Info> &element_infos,
         Slic3r::BoundingBox curr_bbox;
         for (const auto &poly : current_footprint) curr_bbox.merge(poly.bounding_box());
 
-        const double base_height = 10.0;
-        const double z_step      = 0.2;
+        const double base_height = g_svg_base_height;
+        const double z_step      = g_svg_z_step;
         double height = base_height;
         for (size_t j = 0; j < processed_footprints.size(); ++j) {
             // Skip the expensive exact intersection if bounding boxes don't overlap.

@@ -4815,13 +4815,17 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path>& input_
                 };
 
                 struct SvgImportDlg final : public wxDialog {
-                    wxSpinCtrl    *spin_concurrent = nullptr;
-                    wxSpinCtrl    *spin_colors     = nullptr;
-                    wxTextCtrl    *text_pal        = nullptr;
-                    wxRadioButton *rad_auto        = nullptr;
-                    wxRadioButton *rad_palette     = nullptr;
+                    wxSpinCtrl       *spin_concurrent  = nullptr;
+                    wxSpinCtrlDouble *spin_base_height = nullptr;
+                    wxSpinCtrlDouble *spin_z_step      = nullptr;
+                    wxSpinCtrl       *spin_colors      = nullptr;
+                    wxTextCtrl       *text_pal         = nullptr;
+                    wxRadioButton    *rad_auto         = nullptr;
+                    wxRadioButton    *rad_palette      = nullptr;
 
-                    SvgImportDlg(wxWindow *parent, int n_unique, int max_n, int default_concurrent)
+                    SvgImportDlg(wxWindow *parent, int n_unique, int max_n,
+                                 int default_concurrent,
+                                 double default_base_height, double default_z_step)
                         : wxDialog(parent, wxID_ANY, _L("SVG Import Settings"),
                                    wxDefaultPosition, wxSize(440, -1),
                                    wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER)
@@ -4844,6 +4848,36 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path>& input_
                                 wxSP_ARROW_KEYS, 1, (int)MAXIMUM_EXTRUDER_NUMBER,
                                 std::min(default_concurrent, (int)MAXIMUM_EXTRUDER_NUMBER));
                             hs->Add(spin_concurrent, 0, wxALIGN_CENTER_VERTICAL);
+                            vs->Add(hs, 0, wxLEFT | wxRIGHT, 16);
+                        }
+                        vs->AddSpacer(8);
+
+                        // Base height (first layer height)
+                        {
+                            auto *hs = new wxBoxSizer(wxHORIZONTAL);
+                            hs->Add(new wxStaticText(this, wxID_ANY,
+                                        _L("Base layer height (mm):")),
+                                    0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 8);
+                            spin_base_height = new wxSpinCtrlDouble(this, wxID_ANY, wxEmptyString,
+                                wxDefaultPosition, wxSize(90, -1),
+                                wxSP_ARROW_KEYS, 0.1, 200.0, default_base_height, 0.5);
+                            spin_base_height->SetDigits(1);
+                            hs->Add(spin_base_height, 0, wxALIGN_CENTER_VERTICAL);
+                            vs->Add(hs, 0, wxLEFT | wxRIGHT, 16);
+                        }
+                        vs->AddSpacer(8);
+
+                        // Z step between color layers
+                        {
+                            auto *hs = new wxBoxSizer(wxHORIZONTAL);
+                            hs->Add(new wxStaticText(this, wxID_ANY,
+                                        _L("Layer step height (mm):")),
+                                    0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 8);
+                            spin_z_step = new wxSpinCtrlDouble(this, wxID_ANY, wxEmptyString,
+                                wxDefaultPosition, wxSize(90, -1),
+                                wxSP_ARROW_KEYS, 0.01, 10.0, default_z_step, 0.05);
+                            spin_z_step->SetDigits(2);
+                            hs->Add(spin_z_step, 0, wxALIGN_CENTER_VERTICAL);
                             vs->Add(hs, 0, wxLEFT | wxRIGHT, 16);
                         }
                         vs->AddSpacer(12);
@@ -4885,9 +4919,11 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path>& input_
                         rad_auto->SetValue(true);
                     }
 
-                    int  max_concurrent() const { return spin_concurrent->GetValue(); }
-                    bool uses_palette()   const { return rad_palette->GetValue(); }
-                    int  num_colors()     const { return spin_colors->GetValue(); }
+                    int    max_concurrent() const { return spin_concurrent->GetValue(); }
+                    double base_height()    const { return spin_base_height->GetValue(); }
+                    double z_step()         const { return spin_z_step->GetValue(); }
+                    bool   uses_palette()   const { return rad_palette->GetValue(); }
+                    int    num_colors()     const { return spin_colors->GetValue(); }
 
                     std::vector<std::string> palette_colors() const {
                         std::vector<std::string> out;
@@ -4903,13 +4939,17 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path>& input_
                 };
 
                 SvgImportDlg import_dlg(q, n_unique, max_n,
-                                        Slic3r::g_svg_max_concurrent_colors);
+                                        Slic3r::g_svg_max_concurrent_colors,
+                                        Slic3r::g_svg_base_height,
+                                        Slic3r::g_svg_z_step);
                 if (import_dlg.ShowModal() != wxID_OK) {
                     is_user_cancel = true;
                     continue;
                 }
 
                 Slic3r::g_svg_max_concurrent_colors = import_dlg.max_concurrent();
+                Slic3r::g_svg_base_height           = import_dlg.base_height();
+                Slic3r::g_svg_z_step                = import_dlg.z_step();
 
                 // Build final_colors and remap (identity by default).
                 svg_final_colors = svg_import_colors;
