@@ -4783,9 +4783,10 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path>& input_
         std::vector<std::string> svg_import_colors;
         std::vector<std::string> svg_final_colors;
         std::map<std::string, int> svg_color_remap;
-        bool   svg_do_remap          = false;
-        int    svg_target_n          = 0;
+        bool   svg_do_remap           = false;
+        int    svg_target_n           = 0;
         double svg_slice_layer_height = 0.2;
+        bool   svg_single_nozzle      = false;
 
         if (boost::algorithm::iends_with(path.string(), ".svg")) {
             svg_import_colors = Slic3r::svg_collect_unique_colors(path.string().c_str());
@@ -4824,6 +4825,7 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path>& input_
                     wxTextCtrl       *text_pal          = nullptr;
                     wxRadioButton    *rad_auto          = nullptr;
                     wxRadioButton    *rad_palette       = nullptr;
+                    wxCheckBox       *chk_single_nozzle = nullptr;
 
                     SvgImportDlg(wxWindow *parent, int n_unique, int max_n,
                                  int default_concurrent,
@@ -4924,6 +4926,13 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path>& input_
                         text_pal->Enable(false);
                         vs->Add(text_pal, 0, wxEXPAND | wxLEFT | wxRIGHT, 16);
                         vs->AddSpacer(12);
+
+                        // Single-nozzle filament swap mode
+                        chk_single_nozzle = new wxCheckBox(this, wxID_ANY,
+                            _L("Single-nozzle filament swap (all parts use extruder 1, add Color Change events)"));
+                        vs->Add(chk_single_nozzle, 0, wxLEFT | wxRIGHT, 16);
+                        vs->AddSpacer(12);
+
                         vs->Add(CreateButtonSizer(wxOK | wxCANCEL), 0,
                                 wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 16);
                         SetSizerAndFit(vs);
@@ -4937,12 +4946,13 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path>& input_
                         rad_auto->SetValue(true);
                     }
 
-                    int    max_concurrent()  const { return spin_concurrent->GetValue(); }
-                    double base_height()     const { return spin_base_height->GetValue(); }
-                    double z_step()          const { return spin_z_step->GetValue(); }
+                    int    max_concurrent()     const { return spin_concurrent->GetValue(); }
+                    double base_height()        const { return spin_base_height->GetValue(); }
+                    double z_step()             const { return spin_z_step->GetValue(); }
                     double slice_layer_height() const { return spin_slice_height->GetValue(); }
-                    bool   uses_palette()    const { return rad_palette->GetValue(); }
-                    int    num_colors()      const { return spin_colors->GetValue(); }
+                    bool   uses_palette()       const { return rad_palette->GetValue(); }
+                    int    num_colors()         const { return spin_colors->GetValue(); }
+                    bool   single_nozzle()      const { return chk_single_nozzle->IsChecked(); }
 
                     std::vector<std::string> palette_colors() const {
                         std::vector<std::string> out;
@@ -4971,6 +4981,7 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path>& input_
                 Slic3r::g_svg_base_height           = import_dlg.base_height();
                 Slic3r::g_svg_z_step                = import_dlg.z_step();
                 svg_slice_layer_height              = import_dlg.slice_layer_height();
+                svg_single_nozzle                   = import_dlg.single_nozzle();
 
                 // Build final_colors and remap (identity by default).
                 svg_final_colors = svg_import_colors;
@@ -5779,13 +5790,15 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path>& input_
                 wxGetApp().get_tab(Preset::TYPE_PRINT)->update();
 
                 // Insert ToolChange events for single-nozzle multi-color printing.
-                // Each event fires at the layer top where that extruder starts printing,
-                // snapped to the slice layer height.
-                {
-                    // Build snapped_z → extruder map: one extruder per distinct Z level.
-                    // Multiple volumes of the same extruder at the same snapped_z collapse to one.
-                    std::map<double, int> z_to_ext;
+                // Only active when the user enabled "Single-nozzle filament swap" in the dialog.
+                if (svg_single_nozzle) {
                     const double lh = svg_slice_layer_height > 0.0 ? svg_slice_layer_height : 0.2;
+
+                    // Phase 1: build extruder → max_snapped_Z across ALL volumes of that extruder.
+                    // Using max (not lowest-ID-per-Z) ensures each extruder gets exactly one TC
+                    // even when multiple volumes share the same extruder ID (e.g. after remapping)
+                    // or when a stroke sub-volume inflates the max_Z of a color group.
+                    std::map<int, double> ext_maxz;
                     for (const ModelObject *o : model.objects) {
                         for (const ModelVolume *vol : o->volumes) {
                             if (!vol->config.has("extruder")) continue;
@@ -5794,13 +5807,27 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path>& input_
                             double raw_z   = vol->mesh().bounding_box().max(2);
                             double snapped = std::round(raw_z / lh) * lh;
                             if (snapped < lh) snapped = lh;
-                            // At each snapped_z keep the extruder with the lowest ID
-                            // (arbitrary but deterministic tiebreak).
-                            auto it = z_to_ext.find(snapped);
-                            if (it == z_to_ext.end() || ext_id < it->second)
-                                z_to_ext[snapped] = ext_id;
+                            auto it = ext_maxz.find(ext_id);
+                            if (it == ext_maxz.end() || snapped > it->second)
+                                ext_maxz[ext_id] = snapped;
                         }
                     }
+
+                    // Phase 2: convert to snapped_Z → extruder, resolving Z collisions by
+                    // bumping to the next available layer height (preserves relative ordering).
+                    std::map<double, int> z_to_ext;
+                    for (const auto &[ext, z] : ext_maxz) {
+                        double z_cand = z;
+                        while (z_to_ext.count(z_cand))
+                            z_cand += lh;
+                        z_to_ext[z_cand] = ext;
+                    }
+
+                    // Reset all volumes to extruder 1 so the slicer treats the model
+                    // as single-material and uses the ToolChange events instead.
+                    for (ModelObject *o : model.objects)
+                        for (ModelVolume *vol : o->volumes)
+                            vol->config.set("extruder", 1);
 
                     if (!z_to_ext.empty()) {
                         int plate_idx = partplate_list.get_curr_plate_index();
