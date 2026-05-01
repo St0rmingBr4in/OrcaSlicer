@@ -4783,8 +4783,9 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path>& input_
         std::vector<std::string> svg_import_colors;
         std::vector<std::string> svg_final_colors;
         std::map<std::string, int> svg_color_remap;
-        bool svg_do_remap = false;
-        int  svg_target_n = 0;
+        bool   svg_do_remap          = false;
+        int    svg_target_n          = 0;
+        double svg_slice_layer_height = 0.2;
 
         if (boost::algorithm::iends_with(path.string(), ".svg")) {
             svg_import_colors = Slic3r::svg_collect_unique_colors(path.string().c_str());
@@ -4815,17 +4816,19 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path>& input_
                 };
 
                 struct SvgImportDlg final : public wxDialog {
-                    wxSpinCtrl       *spin_concurrent  = nullptr;
-                    wxSpinCtrlDouble *spin_base_height = nullptr;
-                    wxSpinCtrlDouble *spin_z_step      = nullptr;
-                    wxSpinCtrl       *spin_colors      = nullptr;
-                    wxTextCtrl       *text_pal         = nullptr;
-                    wxRadioButton    *rad_auto         = nullptr;
-                    wxRadioButton    *rad_palette      = nullptr;
+                    wxSpinCtrl       *spin_concurrent   = nullptr;
+                    wxSpinCtrlDouble *spin_base_height  = nullptr;
+                    wxSpinCtrlDouble *spin_z_step       = nullptr;
+                    wxSpinCtrlDouble *spin_slice_height = nullptr;
+                    wxSpinCtrl       *spin_colors       = nullptr;
+                    wxTextCtrl       *text_pal          = nullptr;
+                    wxRadioButton    *rad_auto          = nullptr;
+                    wxRadioButton    *rad_palette       = nullptr;
 
                     SvgImportDlg(wxWindow *parent, int n_unique, int max_n,
                                  int default_concurrent,
-                                 double default_base_height, double default_z_step)
+                                 double default_base_height, double default_z_step,
+                                 double default_slice_height)
                         : wxDialog(parent, wxID_ANY, _L("SVG Import Settings"),
                                    wxDefaultPosition, wxSize(440, -1),
                                    wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER)
@@ -4880,6 +4883,21 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path>& input_
                             hs->Add(spin_z_step, 0, wxALIGN_CENTER_VERTICAL);
                             vs->Add(hs, 0, wxLEFT | wxRIGHT, 16);
                         }
+                        vs->AddSpacer(8);
+
+                        // Slice layer height (for ToolChange Z snapping)
+                        {
+                            auto *hs = new wxBoxSizer(wxHORIZONTAL);
+                            hs->Add(new wxStaticText(this, wxID_ANY,
+                                        _L("Slice layer height (mm):")),
+                                    0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 8);
+                            spin_slice_height = new wxSpinCtrlDouble(this, wxID_ANY, wxEmptyString,
+                                wxDefaultPosition, wxSize(90, -1),
+                                wxSP_ARROW_KEYS, 0.01, 2.0, default_slice_height, 0.05);
+                            spin_slice_height->SetDigits(2);
+                            hs->Add(spin_slice_height, 0, wxALIGN_CENTER_VERTICAL);
+                            vs->Add(hs, 0, wxLEFT | wxRIGHT, 16);
+                        }
                         vs->AddSpacer(12);
 
                         // Color count / quantization
@@ -4919,11 +4937,12 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path>& input_
                         rad_auto->SetValue(true);
                     }
 
-                    int    max_concurrent() const { return spin_concurrent->GetValue(); }
-                    double base_height()    const { return spin_base_height->GetValue(); }
-                    double z_step()         const { return spin_z_step->GetValue(); }
-                    bool   uses_palette()   const { return rad_palette->GetValue(); }
-                    int    num_colors()     const { return spin_colors->GetValue(); }
+                    int    max_concurrent()  const { return spin_concurrent->GetValue(); }
+                    double base_height()     const { return spin_base_height->GetValue(); }
+                    double z_step()          const { return spin_z_step->GetValue(); }
+                    double slice_layer_height() const { return spin_slice_height->GetValue(); }
+                    bool   uses_palette()    const { return rad_palette->GetValue(); }
+                    int    num_colors()      const { return spin_colors->GetValue(); }
 
                     std::vector<std::string> palette_colors() const {
                         std::vector<std::string> out;
@@ -4941,7 +4960,8 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path>& input_
                 SvgImportDlg import_dlg(q, n_unique, max_n,
                                         Slic3r::g_svg_max_concurrent_colors,
                                         Slic3r::g_svg_base_height,
-                                        Slic3r::g_svg_z_step);
+                                        Slic3r::g_svg_z_step,
+                                        svg_slice_layer_height);
                 if (import_dlg.ShowModal() != wxID_OK) {
                     is_user_cancel = true;
                     continue;
@@ -4950,6 +4970,7 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path>& input_
                 Slic3r::g_svg_max_concurrent_colors = import_dlg.max_concurrent();
                 Slic3r::g_svg_base_height           = import_dlg.base_height();
                 Slic3r::g_svg_z_step                = import_dlg.z_step();
+                svg_slice_layer_height              = import_dlg.slice_layer_height();
 
                 // Build final_colors and remap (identity by default).
                 svg_final_colors = svg_import_colors;
@@ -5757,37 +5778,50 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path>& input_
                 }
                 wxGetApp().get_tab(Preset::TYPE_PRINT)->update();
 
-                // Insert pause G-codes at Z levels where new extruder colors first appear.
+                // Insert ToolChange events for single-nozzle multi-color printing.
+                // Each event fires at the layer top where that extruder starts printing,
+                // snapped to the slice layer height.
                 {
-                    std::map<double, std::set<int>> z_to_extruders;
+                    // Build snapped_z → extruder map: one extruder per distinct Z level.
+                    // Multiple volumes of the same extruder at the same snapped_z collapse to one.
+                    std::map<double, int> z_to_ext;
+                    const double lh = svg_slice_layer_height > 0.0 ? svg_slice_layer_height : 0.2;
                     for (const ModelObject *o : model.objects) {
                         for (const ModelVolume *vol : o->volumes) {
                             if (!vol->config.has("extruder")) continue;
                             int ext_id = vol->config.extruder();
                             if (ext_id <= 0) continue;
-                            double max_z = std::round(vol->mesh().bounding_box().max(2) * 1000.0) / 1000.0;
-                            z_to_extruders[max_z].insert(ext_id);
+                            double raw_z   = vol->mesh().bounding_box().max(2);
+                            double snapped = std::round(raw_z / lh) * lh;
+                            if (snapped < lh) snapped = lh;
+                            // At each snapped_z keep the extruder with the lowest ID
+                            // (arbitrary but deterministic tiebreak).
+                            auto it = z_to_ext.find(snapped);
+                            if (it == z_to_ext.end() || ext_id < it->second)
+                                z_to_ext[snapped] = ext_id;
                         }
                     }
-                    if (z_to_extruders.size() > 1) {
-                        std::set<int> seen;
-                        bool          first = true;
+
+                    if (!z_to_ext.empty()) {
                         int plate_idx = partplate_list.get_curr_plate_index();
-                        auto &gcodes  = this->model.plates_custom_gcodes[plate_idx].gcodes;
-                        for (const auto &[z, extruders] : z_to_extruders) {
-                            bool has_new = false;
-                            for (int e : extruders)
-                                if (seen.insert(e).second) has_new = true;
-                            if (!first && has_new) {
-                                CustomGCode::Item pause;
-                                pause.print_z  = z;
-                                pause.type     = CustomGCode::PausePrint;
-                                pause.extruder = 0;
-                                pause.color    = "";
-                                pause.extra    = "Swap filaments for next color layer";
-                                gcodes.push_back(std::move(pause));
-                            }
-                            first = false;
+                        this->model.plates_custom_gcodes[plate_idx].mode =
+                            CustomGCode::MultiAsSingle;
+                        auto &gcodes = this->model.plates_custom_gcodes[plate_idx].gcodes;
+
+                        int prev_ext = -1;
+                        for (const auto &[z, ext] : z_to_ext) {
+                            if (ext == prev_ext) continue; // same color, no change needed
+                            std::string hex_color;
+                            if (ext >= 1 && ext <= (int) svg_final_colors.size())
+                                hex_color = svg_final_colors[ext - 1];
+                            CustomGCode::Item tc;
+                            tc.print_z  = z;
+                            tc.type     = CustomGCode::ToolChange;
+                            tc.extruder = ext;
+                            tc.color    = hex_color;
+                            tc.extra    = "";
+                            gcodes.push_back(std::move(tc));
+                            prev_ext = ext;
                         }
                         std::sort(gcodes.begin(), gcodes.end());
                     }
