@@ -5794,31 +5794,36 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path>& input_
                 if (svg_single_nozzle) {
                     const double lh = svg_slice_layer_height > 0.0 ? svg_slice_layer_height : 0.2;
 
-                    // Phase 1: build extruder → max_snapped_Z across ALL volumes of that extruder.
-                    // Using max (not lowest-ID-per-Z) ensures each extruder gets exactly one TC
-                    // even when multiple volumes share the same extruder ID (e.g. after remapping)
-                    // or when a stroke sub-volume inflates the max_Z of a color group.
-                    std::map<int, double> ext_maxz;
+                    // Build a list of (snapped_world_top_z, ext_id) for each volume.
+                    // The world-space height equals the mesh extent (max_z - min_z)
+                    // because center_geometry_after_creation() centers each mesh at
+                    // Z=0 during add_volume(), so bb.max(2) alone gives only half
+                    // the actual height.
+                    std::vector<std::pair<double, int>> vol_tops;
                     for (const ModelObject *o : model.objects) {
                         for (const ModelVolume *vol : o->volumes) {
                             if (!vol->config.has("extruder")) continue;
                             int ext_id = vol->config.extruder();
                             if (ext_id <= 0) continue;
-                            double raw_z   = vol->mesh().bounding_box().max(2);
-                            double snapped = std::round(raw_z / lh) * lh;
+                            auto bb = vol->mesh().bounding_box();
+                            double world_top = bb.max(2) - bb.min(2);
+                            double snapped = std::round(world_top / lh) * lh;
                             if (snapped < lh) snapped = lh;
-                            auto it = ext_maxz.find(ext_id);
-                            if (it == ext_maxz.end() || snapped > it->second)
-                                ext_maxz[ext_id] = snapped;
+                            vol_tops.emplace_back(snapped, ext_id);
                         }
                     }
 
-                    // Phase 2: convert to snapped_Z → extruder, resolving Z collisions by
-                    // bumping to the next available layer height (preserves relative ordering).
+                    // Sort by Z ascending, then by extruder for deterministic order.
+                    std::sort(vol_tops.begin(), vol_tops.end());
+
+                    // Convert to snapped_Z → extruder map.  Each volume gets its own
+                    // ToolChange at its world-space top Z.  Resolve Z collisions
+                    // (same Z, different extruder) by bumping to the next layer height.
+                    // Entries with the same Z and same extruder are de-duplicated.
                     std::map<double, int> z_to_ext;
-                    for (const auto &[ext, z] : ext_maxz) {
+                    for (const auto &[z, ext] : vol_tops) {
                         double z_cand = z;
-                        while (z_to_ext.count(z_cand))
+                        while (z_to_ext.count(z_cand) && z_to_ext[z_cand] != ext)
                             z_cand += lh;
                         z_to_ext[z_cand] = ext;
                     }
