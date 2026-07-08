@@ -5794,55 +5794,143 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path>& input_
                 if (svg_single_nozzle) {
                     const double lh = svg_slice_layer_height > 0.0 ? svg_slice_layer_height : 0.2;
 
-                    // Build a list of (snapped_world_top_z, ext_id) for each volume.
-                    // The world-space height equals the mesh extent (max_z - min_z)
-                    // because center_geometry_after_creation() centers each mesh at
-                    // Z=0 during add_volume(), so bb.max(2) alone gives only half
-                    // the actual height.
-                    std::vector<std::pair<double, int>> vol_tops;
+                    // 1. Collect (layer_index, extruder) per volume.
+                    //    Use integer layer indices to avoid FP precision issues.
+                    //    initial_ext = first document-order volume's extruder.
+                    int initial_ext = -1;
+                    std::vector<std::pair<int, int>> vol_layers; // (layer_idx, ext_id)
                     for (const ModelObject *o : model.objects) {
                         for (const ModelVolume *vol : o->volumes) {
                             if (!vol->config.has("extruder")) continue;
                             int ext_id = vol->config.extruder();
                             if (ext_id <= 0) continue;
+                            if (initial_ext < 0) initial_ext = ext_id;
                             auto bb = vol->mesh().bounding_box();
                             double world_top = bb.max(2) - bb.min(2);
-                            double snapped = std::round(world_top / lh) * lh;
-                            if (snapped < lh) snapped = lh;
-                            vol_tops.emplace_back(snapped, ext_id);
+                            int layer = std::max(1, (int)std::round(world_top / lh));
+                            vol_layers.emplace_back(layer, ext_id);
                         }
                     }
+                    if (initial_ext < 0) initial_ext = 1;
+                    std::sort(vol_layers.begin(), vol_layers.end());
 
-                    // Sort by Z ascending, then by extruder for deterministic order.
-                    std::sort(vol_tops.begin(), vol_tops.end());
-
-                    // Convert to snapped_Z → extruder map.  Each volume gets its own
-                    // ToolChange at its world-space top Z.  Resolve Z collisions
-                    // (same Z, different extruder) by bumping to the next layer height.
-                    // Entries with the same Z and same extruder are de-duplicated.
-                    std::map<double, int> z_to_ext;
-                    for (const auto &[z, ext] : vol_tops) {
-                        double z_cand = z;
-                        while (z_to_ext.count(z_cand) && z_to_ext[z_cand] != ext)
-                            z_cand += lh;
-                        z_to_ext[z_cand] = ext;
+                    // 2. Build vol-top layer → extruder map with collision resolution.
+                    std::map<int, int> vtop_map; // layer_idx → ext_id
+                    for (const auto &[layer, ext] : vol_layers) {
+                        int lc = layer;
+                        while (vtop_map.count(lc) && vtop_map[lc] != ext)
+                            lc++;
+                        vtop_map[lc] = ext;
                     }
 
-                    // Reset all volumes to extruder 1 so the slicer treats the model
-                    // as single-material and uses the ToolChange events instead.
-                    for (ModelObject *o : model.objects)
-                        for (ModelVolume *vol : o->volumes)
-                            vol->config.set("extruder", 1);
+                    if (!vtop_map.empty()) {
+                        int max_layer  = vtop_map.rbegin()->first;
+                        int base_layer = (int)std::round(Slic3r::g_svg_base_height / lh);
 
-                    if (!z_to_ext.empty()) {
+                        // 3. Fill layer_map in three passes:
+                        //    A) vol-top layers, B) base layers, C) gap layers.
+                        std::map<int, int> layer_map;
+
+                        // A. Vol-top layers.
+                        for (auto &[layer, ext] : vtop_map)
+                            layer_map[layer] = ext;
+
+                        // B. Base layers (1..base_layer): initial extruder.
+                        for (int l = 1; l <= std::min(base_layer, max_layer); ++l)
+                            if (!layer_map.count(l))
+                                layer_map[l] = initial_ext;
+
+                        // C-1. Initial-gap transition (base_layer+1 .. first_vtop-1):
+                        //      use the next N unique vol-top extruders in reverse.
+                        {
+                            int first_vtop = vtop_map.begin()->first;
+                            std::vector<int> trans_ls;
+                            for (int l = base_layer + 1; l < first_vtop; ++l)
+                                if (!layer_map.count(l))
+                                    trans_ls.push_back(l);
+
+                            if (!trans_ls.empty()) {
+                                std::vector<int> next_exts;
+                                std::set<int> seen{initial_ext,
+                                                   vtop_map.begin()->second};
+                                for (auto it = std::next(vtop_map.begin());
+                                     it != vtop_map.end(); ++it)
+                                    if (seen.insert(it->second).second)
+                                        next_exts.push_back(it->second);
+
+                                int nc = std::max(1,
+                                    std::min((int)trans_ls.size() - 1,
+                                             (int)next_exts.size()));
+                                std::vector<int> cols(
+                                    next_exts.begin(),
+                                    next_exts.begin() + std::min(nc,
+                                        (int)next_exts.size()));
+                                std::reverse(cols.begin(), cols.end());
+
+                                int bulk = (int)trans_ls.size() - (nc - 1);
+                                int ci = 0, cnt = 0;
+                                for (int l : trans_ls) {
+                                    layer_map[l] = cols[ci];
+                                    if (++cnt >= (ci == 0 ? bulk : 1)
+                                        && ci + 1 < (int)cols.size()) {
+                                        ++ci; cnt = 0;
+                                    }
+                                }
+                            }
+                        }
+
+                        // C-2. Subsequent gaps (between consecutive vol tops):
+                        //      single-layer gaps use initial_ext;
+                        //      multi-layer gaps cycle remaining unique extruders
+                        //      (sorted by max vol-top layer desc).
+                        {
+                            auto vt = std::vector<std::pair<int,int>>(
+                                vtop_map.begin(), vtop_map.end());
+                            for (size_t i = 0; i + 1 < vt.size(); ++i) {
+                                int la = vt[i].first, lb = vt[i+1].first;
+                                std::vector<int> gap_ls;
+                                for (int l = la + 1; l < lb; ++l)
+                                    if (!layer_map.count(l))
+                                        gap_ls.push_back(l);
+                                if (gap_ls.empty()) continue;
+
+                                if (gap_ls.size() == 1) {
+                                    layer_map[gap_ls[0]] = initial_ext;
+                                    continue;
+                                }
+
+                                std::map<int, int> rem_max;
+                                for (auto &[ly, ex] : vtop_map)
+                                    if (ly > lb)
+                                        rem_max[ex] = std::max(rem_max[ex], ly);
+                                std::vector<std::pair<int,int>> sr;
+                                for (auto &[ex, ml] : rem_max)
+                                    sr.emplace_back(ml, ex);
+                                std::sort(sr.rbegin(), sr.rend());
+                                if (sr.empty()) continue;
+
+                                for (size_t j = 0; j < gap_ls.size(); ++j)
+                                    layer_map[gap_ls[j]] =
+                                        sr[j % sr.size()].second;
+                            }
+                        }
+
+                        // 5. Reset all volumes to extruder 1.
+                        for (ModelObject *o : model.objects)
+                            for (ModelVolume *vol : o->volumes)
+                                vol->config.set("extruder", 1);
+
+                        // 6. Emit TCs (skip consecutive same-extruder).
                         int plate_idx = partplate_list.get_curr_plate_index();
                         this->model.plates_custom_gcodes[plate_idx].mode =
                             CustomGCode::MultiAsSingle;
-                        auto &gcodes = this->model.plates_custom_gcodes[plate_idx].gcodes;
+                        auto &gcodes =
+                            this->model.plates_custom_gcodes[plate_idx].gcodes;
 
                         int prev_ext = -1;
-                        for (const auto &[z, ext] : z_to_ext) {
-                            if (ext == prev_ext) continue; // same color, no change needed
+                        for (const auto &[layer, ext] : layer_map) {
+                            if (ext == prev_ext) continue;
+                            double z = layer * lh;
                             std::string hex_color;
                             if (ext >= 1 && ext <= (int) svg_final_colors.size())
                                 hex_color = svg_final_colors[ext - 1];
